@@ -31,6 +31,15 @@ type Driver struct {
 	BasicAuthUser string
 	BasicAuthPass string
 
+	// QueryOptions holds default options for every /db/query request.
+	// BlobAsArray is always forced to true and Associative is always forced
+	// to false.
+	QueryOptions rqlitehttp.QueryOptions
+
+	// ExecuteOptions holds default options for every /db/execute request.
+	// Transaction is always forced to true for transaction commits.
+	ExecuteOptions rqlitehttp.ExecuteOptions
+
 	// AllowQueryInTxn permits Query/QueryContext calls during a transaction.
 	// When true the query executes directly against the database outside the
 	// buffered transaction. When false (default) any Query inside a transaction
@@ -57,6 +66,8 @@ func (d *Driver) Open(name string) (_ driver.Conn, err error) {
 	return &Conn{
 		Client:          client,
 		allowQueryInTxn: d.AllowQueryInTxn,
+		queryOptions:    d.QueryOptions,
+		execOptions:     d.ExecuteOptions,
 	}, nil
 }
 
@@ -64,6 +75,8 @@ type Conn struct {
 	*rqlitehttp.Client
 
 	allowQueryInTxn bool
+	queryOptions    rqlitehttp.QueryOptions
+	execOptions     rqlitehttp.ExecuteOptions
 	inTransaction   bool
 	txBuffer        []*rqlitehttp.SQLStatement
 }
@@ -101,7 +114,9 @@ func (tx *Tx) Commit() error {
 		return nil
 	}
 
-	er, err := tx.conn.Execute(tx.ctx, rqlitehttp.SQLStatements(tx.conn.txBuffer), &rqlitehttp.ExecuteOptions{Transaction: true})
+	opts := tx.conn.execOptions
+	opts.Transaction = true
+	er, err := tx.conn.Execute(tx.ctx, rqlitehttp.SQLStatements(tx.conn.txBuffer), &opts)
 	if err != nil {
 		return err
 	} else if er.Error != "" {
@@ -207,7 +222,7 @@ func (s *Stmt) ExecContext(ctx context.Context, args []driver.NamedValue) (drive
 			PositionalParams: positionalParams,
 			NamedParams:      namedParams,
 		},
-	}, &rqlitehttp.ExecuteOptions{})
+	}, &s.Conn.execOptions)
 	if err != nil {
 		return nil, err
 	} else if er.Error != "" {
@@ -238,15 +253,16 @@ func (s *Stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driv
 		return nil, err
 	}
 
+	opts := s.Conn.queryOptions
+	opts.BlobAsArray = true
+	opts.Associative = false
 	qr, err := s.Conn.Query(ctx, rqlitehttp.SQLStatements{
 		&rqlitehttp.SQLStatement{
 			SQL:              s.Stmt,
 			PositionalParams: positionalParams,
 			NamedParams:      namedParams,
 		},
-	}, &rqlitehttp.QueryOptions{
-		BlobAsArray: true,
-	})
+	}, &opts)
 	if err != nil {
 		return nil, err
 	} else if qr.Error != "" {
