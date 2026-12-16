@@ -1584,3 +1584,46 @@ func Test_Client_TransportTimeoutCanFailOver(t *testing.T) {
 		t.Fatalf("attempts = %d, err = %v, timeout in chain = %v", attempts, err, errors.Is(err, context.DeadlineExceeded))
 	}
 }
+
+func Test_Load_ResponseErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name, body, want string
+	}{
+		{"request", `{"error":"not leader"}`, "not leader"},
+		{"legacy", `{"results":[{"error":"no such table"}]}`, "statement 0: no such table"},
+		{"structured", `{"results":[{},{"error_v2":{"message":"constraint failed","sqlite":{"code":19}}}]}`, "statement 1: constraint failed"},
+		{"success", `{"results":[{"rows_affected":1}]}`, ""},
+		{"empty", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				io.WriteString(w, tc.body)
+			}))
+			defer server.Close()
+			c, err := NewClient(server.URL, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			for _, promote := range []bool{false, true} {
+				c.PromoteErrors(promote)
+				err := c.Load(t.Context(), bytes.NewBufferString("INSERT INTO t VALUES(1)"), nil)
+				if tc.want == "" {
+					if err != nil {
+						t.Fatal(err)
+					}
+					continue
+				}
+				if err == nil || err.Error() != tc.want {
+					t.Errorf("promote=%v: got %v, want %q", promote, err, tc.want)
+				}
+				if tc.name == "structured" {
+					var stmtErr *StatementError
+					if !errors.As(err, &stmtErr) || stmtErr.SQLite == nil || stmtErr.SQLite.Code != 19 {
+						t.Errorf("expected SQLite constraint error, got %v", err)
+					}
+				}
+			}
+		})
+	}
+}

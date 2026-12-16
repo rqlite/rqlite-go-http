@@ -739,6 +739,7 @@ func (c *Client) Backup(ctx context.Context, opts *BackupOptions) (io.ReadCloser
 
 // Load streams data from r into the node, to load or restore data. Load automatically
 // detects the format of the data, and can handle both plain text and SQLite binary data.
+// Load always returns database errors, regardless of the PromoteErrors setting.
 // opts may be nil, in which case default options are used.
 func (c *Client) Load(ctx context.Context, r io.Reader, opts *LoadOptions) error {
 	params, err := makeURLValues(opts)
@@ -767,7 +768,13 @@ func (c *Client) Load(ctx context.Context, r io.Reader, opts *LoadOptions) error
 		body, _ := io.ReadAll(resp.Body)
 		return fmt.Errorf("unexpected status code: %d, body: %s", resp.StatusCode, body)
 	}
-	return nil
+	// Some successful loads have an empty body. SQL loads can report errors
+	// in an execute response even when the HTTP status is 200.
+	var result ExecuteResponse
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil && err != io.EOF {
+		return err
+	}
+	return result.Err()
 }
 
 // Boot streams a raw SQLite file into a single-node system, effectively initializing
