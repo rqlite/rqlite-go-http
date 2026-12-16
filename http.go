@@ -305,6 +305,10 @@ func (qr *QueryResponse) GetQueryResultsAssoc() []QueryResultAssoc {
 
 // UnmarshalJSON implements the json.Unmarshaler interface for QueryResponse.
 func (qr *QueryResponse) UnmarshalJSON(data []byte) error {
+	return qr.decode(data, false)
+}
+
+func (qr *QueryResponse) decode(data []byte, associative bool) error {
 	type Alias QueryResponse
 	aux := &struct {
 		Results json.RawMessage `json:"results"`
@@ -313,7 +317,7 @@ func (qr *QueryResponse) UnmarshalJSON(data []byte) error {
 	if err := decodeUseNumber(data, aux); err != nil {
 		return err
 	}
-	results, err := decodeResults[QueryResult, QueryResultAssoc](aux.Results)
+	results, err := decodeResults[QueryResult, QueryResultAssoc](aux.Results, associative)
 	if err != nil {
 		return err
 	}
@@ -430,6 +434,10 @@ func (rr *RequestResponse) Err() error {
 
 // UnmarshalJSON implements the json.Unmarshaler interface for RequestResponse.
 func (rr *RequestResponse) UnmarshalJSON(data []byte) error {
+	return rr.decode(data, false)
+}
+
+func (rr *RequestResponse) decode(data []byte, associative bool) error {
 	type Alias RequestResponse
 	aux := &struct {
 		Results json.RawMessage `json:"results"`
@@ -438,7 +446,7 @@ func (rr *RequestResponse) UnmarshalJSON(data []byte) error {
 	if err := decodeUseNumber(data, aux); err != nil {
 		return err
 	}
-	results, err := decodeResults[RequestResult, RequestResultAssoc](aux.Results)
+	results, err := decodeResults[RequestResult, RequestResultAssoc](aux.Results, associative)
 	if err != nil {
 		return err
 	}
@@ -453,9 +461,17 @@ func decodeUseNumber(data []byte, out any) error {
 	return dec.Decode(out)
 }
 
-// decodeResults attempts to decode a results payload into either []Default or
-// []Assoc, in that order, returning the first that succeeds.
-func decodeResults[Default, Assoc any](data json.RawMessage) (any, error) {
+// Write-only and error-only results fit both shapes. Honor an explicit
+// associative request, otherwise infer the shape for standalone JSON decoding.
+func decodeResults[Default, Assoc any](data json.RawMessage, associative bool) (any, error) {
+	var assoc []Assoc
+	if associative {
+		if len(data) == 0 {
+			return assoc, nil
+		}
+		err := decodeUseNumber(data, &assoc)
+		return assoc, err
+	}
 	if len(data) == 0 {
 		return nil, nil
 	}
@@ -463,7 +479,6 @@ func decodeResults[Default, Assoc any](data json.RawMessage) (any, error) {
 	if err := decodeUseNumber(data, &def); err == nil {
 		return def, nil
 	}
-	var assoc []Assoc
 	if err := decodeUseNumber(data, &assoc); err == nil {
 		return assoc, nil
 	}
@@ -660,9 +675,7 @@ func (c *Client) Query(ctx context.Context, statements SQLStatements, opts *Quer
 	}
 
 	var queryResponse QueryResponse
-	dec := json.NewDecoder(bytes.NewReader(respBody))
-	dec.UseNumber()
-	if err := dec.Decode(&queryResponse); err != nil {
+	if err := queryResponse.decode(respBody, queryParams.Has("associative")); err != nil {
 		return nil, err
 	}
 	if c.promoteErrors.Load() {
@@ -711,9 +724,7 @@ func (c *Client) Request(ctx context.Context, statements SQLStatements, opts *Re
 	}
 
 	var reqResp RequestResponse
-	dec := json.NewDecoder(bytes.NewReader(respBody))
-	dec.UseNumber()
-	if err := dec.Decode(&reqResp); err != nil {
+	if err := reqResp.decode(respBody, reqParams.Has("associative")); err != nil {
 		return nil, err
 	}
 	if c.promoteErrors.Load() {

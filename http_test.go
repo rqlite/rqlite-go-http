@@ -1704,3 +1704,50 @@ func Test_Client_RetryRestoredHost(t *testing.T) {
 		t.Fatalf("expected one attempt per host, got %v", attempts)
 	}
 }
+
+func Test_Client_AssociativeWithoutRows(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !r.URL.Query().Has("associative") {
+			t.Error("missing associative option")
+		}
+		switch r.URL.Path {
+		case requestPath:
+			io.WriteString(w, `{"results":[{"rows_affected":1,"last_insert_id":7}],"raft_index":9}`)
+		case queryPath:
+			io.WriteString(w, `{"results":[{"error":"no such table"}]}`)
+		}
+	}))
+	defer server.Close()
+	c, err := NewClient(server.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	t.Run("write only", func(t *testing.T) {
+		resp, err := c.Request(t.Context(), NewSQLStatementsFromStrings([]string{"INSERT INTO t DEFAULT VALUES"}), &RequestOptions{Associative: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := resp.Results.([]RequestResultAssoc); !ok {
+			t.Fatalf("unexpected result type %T", resp.Results)
+		}
+		rows := resp.GetRequestResultsAssoc()
+		if len(rows) != 1 || rows[0].LastInsertID == nil || *rows[0].LastInsertID != 7 || resp.RaftIndex != 9 {
+			t.Fatalf("unexpected response: %+v", resp)
+		}
+	})
+	t.Run("error only", func(t *testing.T) {
+		c.PromoteErrors(true)
+		resp, err := c.Query(t.Context(), NewSQLStatementsFromStrings([]string{"SELECT * FROM missing"}), &QueryOptions{Associative: true})
+		var stmtErr *StatementError
+		if !errors.As(err, &stmtErr) {
+			t.Fatalf("expected statement error, got %v", err)
+		}
+		if _, ok := resp.Results.([]QueryResultAssoc); !ok {
+			t.Fatalf("unexpected result type %T", resp.Results)
+		}
+		if rows := resp.GetQueryResultsAssoc(); len(rows) != 1 || rows[0].Error != stmtErr {
+			t.Fatalf("unexpected results: %+v", rows)
+		}
+	})
+}

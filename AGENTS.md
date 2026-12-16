@@ -27,9 +27,9 @@ and uses only the standard library. Keep public examples in `README.md` and
 - Preserve `json.Number` for numbers in rows, including inside custom
   `UnmarshalJSON` methods. Use `decodeUseNumber` to avoid losing precision.
 - For `Query` and `Request`, cover both default (`columns`, `values`) and
-  associative (`rows`, map-valued `types`) results. `decodeResults` tries the
-  default slice first, so even an associative request can yield a default
-  slice for error-only results. The typed getters panic on a mismatched type.
+  associative (`rows`, map-valued `types`) results. Honor the associative
+  option even for write-only or error-only results. Standalone JSON decoding
+  infers the shape, trying default first. Typed getters require a matching type.
 - HTTP and decoding failures return Go errors. An HTTP 200 can still carry a
   database error. `resp.Err()` checks the top-level error first, then wraps the
   first failed statement with its zero-based index. Preserve `errors.As` access
