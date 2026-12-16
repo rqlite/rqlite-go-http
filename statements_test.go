@@ -1,6 +1,7 @@
 package http
 
 import (
+	"encoding/json"
 	"reflect"
 	"testing"
 )
@@ -50,5 +51,36 @@ func Test_NewSQLStatementFrom_Named(t *testing.T) {
 	}}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got: %v, want: %v", got, want)
+	}
+}
+
+func Test_SQLStatement_BlobParameters(t *testing.T) {
+	blob := []byte{0, 127, 255}
+	for _, tc := range []struct {
+		name string
+		stmt *SQLStatement
+		want string
+	}{
+		{"positional", &SQLStatement{SQL: "SELECT ?, ?, ?", PositionalParams: []any{blob, []byte{}, []byte(nil)}},
+			`["SELECT ?, ?, ?",[0,127,255],[],null]`},
+		{"named", &SQLStatement{SQL: "SELECT :a, :b, :c", NamedParams: map[string]any{"a": blob, "b": []byte{}, "c": []byte(nil)}},
+			`["SELECT :a, :b, :c",{"a":[0,127,255],"b":[],"c":null}]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := json.Marshal(tc.stmt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != tc.want {
+				t.Errorf("got %s, want %s", got, tc.want)
+			}
+			original := tc.stmt.NamedParams["a"]
+			if tc.stmt.PositionalParams != nil {
+				original = tc.stmt.PositionalParams[0]
+			}
+			if !reflect.DeepEqual(original, []byte{0, 127, 255}) {
+				t.Errorf("modified parameter: %#v", original)
+			}
+		})
 	}
 }

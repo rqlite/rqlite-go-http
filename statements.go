@@ -35,26 +35,44 @@ func NewSQLStatement(stmt string, args ...any) (*SQLStatement, error) {
 	return &s, nil
 }
 
-// MarshalJSON implements a custom JSON representation so that SQL statements
-// always appear as an array in the format rqlite expects.
+// MarshalJSON encodes plain SQL as a string and parameterized SQL as an array.
 func (s *SQLStatement) MarshalJSON() ([]byte, error) {
 	if len(s.NamedParams) > 0 {
 		// e.g. ["INSERT INTO foo(name, age) VALUES(:name, :age)", { "name": "...", "age": ... }]
-		arr := []any{s.SQL, s.NamedParams}
-		return json.Marshal(arr)
+		params := make(map[string]any, len(s.NamedParams))
+		for name, value := range s.NamedParams {
+			params[name] = wireParameter(value)
+		}
+		return json.Marshal([]any{s.SQL, params})
 	}
 
 	if len(s.PositionalParams) > 0 {
 		// e.g. ["INSERT INTO foo(name, age) VALUES(?, ?)", "param1", 123, ...]
 		arr := make([]any, 1, 1+len(s.PositionalParams))
 		arr[0] = s.SQL
-		arr = append(arr, s.PositionalParams...)
+		for _, value := range s.PositionalParams {
+			arr = append(arr, wireParameter(value))
+		}
 		return json.Marshal(arr)
 	}
 
 	// No parameters => just return "SQL" as a JSON string.
 	// e.g. "CREATE TABLE foo (id INTEGER NOT NULL ...)"
 	return json.Marshal(s.SQL)
+}
+
+// wireParameter uses a wider integer type so encoding/json emits a BLOB as
+// a byte array instead of a base64 string. A nil slice still represents NULL.
+func wireParameter(value any) any {
+	b, ok := value.([]byte)
+	if !ok || b == nil {
+		return value
+	}
+	values := make([]uint16, len(b))
+	for i, v := range b {
+		values[i] = uint16(v)
+	}
+	return values
 }
 
 // UnmarshalJSON implements a custom JSON representation so that SQL statements
