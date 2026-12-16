@@ -172,6 +172,11 @@ type ExecuteResult struct {
 	RowsAffected int64   `json:"rows_affected"`
 	Time         float64 `json:"time,omitempty"`
 
+	// Statements with a RETURNING clause can return rows like a query.
+	Columns []string `json:"columns,omitempty"`
+	Types   []string `json:"types,omitempty"`
+	Values  [][]any  `json:"values,omitempty"`
+
 	// Error is set if the statement failed.
 	Error *StatementError `json:"error_v2,omitempty"`
 }

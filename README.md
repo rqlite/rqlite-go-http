@@ -78,6 +78,8 @@ func main() {
 }
 ```
 
+For writes with a `RETURNING` clause, read `Columns`, `Types`, and `Values` on the corresponding `ExecuteResult`.
+
 ## BLOB parameters
 Pass a `[]byte` as a positional or named parameter to bind a SQLite BLOB.
 An empty `[]byte{}` binds an empty BLOB and `[]byte(nil)` binds SQL NULL.

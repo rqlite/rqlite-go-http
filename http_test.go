@@ -1627,3 +1627,40 @@ func Test_Load_ResponseErrors(t *testing.T) {
 		})
 	}
 }
+
+func Test_Execute_Returning(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"results":[{"rows_affected":1},{"columns":["id"],"types":["integer"],"values":[[9007199254740993]]}]}`)
+	}))
+	defer server.Close()
+	c, err := NewClient(server.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	resp, err := c.Execute(t.Context(), NewSQLStatementsFromStrings([]string{
+		"INSERT INTO t DEFAULT VALUES", "INSERT INTO t DEFAULT VALUES RETURNING id",
+	}), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Results) != 2 || resp.Results[0].RowsAffected != 1 {
+		t.Fatalf("unexpected results: %+v", resp.Results)
+	}
+	// The second result must retain the query fields when re-encoded.
+	if got := resp.Results[1].Values; !reflect.DeepEqual(got, [][]any{{json.Number("9007199254740993")}}) {
+		t.Fatalf("unexpected RETURNING values: %#v", got)
+	}
+	data, err := json.Marshal(resp.Results[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rows QueryResult
+	if err := json.Unmarshal(data, &rows); err != nil {
+		t.Fatal(err)
+	}
+	want := QueryResult{Columns: []string{"id"}, Types: []string{"integer"}, Values: [][]any{{json.Number("9007199254740993")}}}
+	if !reflect.DeepEqual(rows, want) {
+		t.Fatalf("got %s, want %+v", data, want)
+	}
+}
