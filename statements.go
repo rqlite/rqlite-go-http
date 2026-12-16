@@ -75,8 +75,8 @@ func wireParameter(value any) any {
 	return values
 }
 
-// UnmarshalJSON implements a custom JSON representation so that SQL statements
-// always appear as an array in the format rqlite expects.
+// UnmarshalJSON decodes plain or parameterized SQL. Numeric parameters are
+// decoded as json.Number to preserve precision when the statement is resent.
 func (s *SQLStatement) UnmarshalJSON(data []byte) error {
 	var sql string
 	if err := json.Unmarshal(data, &sql); err == nil {
@@ -85,7 +85,7 @@ func (s *SQLStatement) UnmarshalJSON(data []byte) error {
 	}
 
 	var arr []any
-	if err := json.Unmarshal(data, &arr); err != nil {
+	if err := decodeUseNumber(data, &arr); err != nil {
 		return err
 	}
 

@@ -84,3 +84,22 @@ func Test_SQLStatement_BlobParameters(t *testing.T) {
 		})
 	}
 }
+
+func Test_SQLStatement_ParameterPrecision(t *testing.T) {
+	for _, body := range []string{
+		`["SELECT ?",9007199254740993]`,
+		`["SELECT :id",{"id":9223372036854775807}]`,
+	} {
+		var stmt SQLStatement
+		if err := json.Unmarshal([]byte(body), &stmt); err != nil {
+			t.Fatal(err)
+		}
+		got, err := json.Marshal(&stmt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != body {
+			t.Errorf("round trip changed %s to %s", body, got)
+		}
+	}
+}
