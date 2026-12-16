@@ -41,10 +41,10 @@ and uses only the standard library. Keep public examples in `README.md` and
 ## Retries, streaming, and concurrency
 
 - `NewClient` uses a single-host loopback balancer. In `doRequest`, balancers
-  implementing `MarkBad` enable body buffering for replay and failover on
-  `http.Client.Do` errors. HTTP status codes are handled by endpoint methods.
-  Be careful extending retries because a write may already have taken effect.
-- Keep `Load` and `Boot` streaming for non-retrying clients. `Load` reads up to
+  implementing `MarkBad` enable failover for GET and `/db/query` on
+  `http.Client.Do` errors. Never replay a possible write after a lost response.
+  HTTP status codes are handled by endpoint methods.
+- Keep `Load` and `Boot` streaming. `Load` reads up to
   13 bytes to detect SQLite and puts them back with `io.MultiReader`. Close
   response bodies in the client except on successful `Backup`, where the caller
   owns the returned `io.ReadCloser`.

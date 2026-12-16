@@ -926,6 +926,9 @@ func (c *Client) doPlainPostRequest(ctx context.Context, path string, values url
 // doRequest builds and executes an HTTP request, returning the response.
 func (c *Client) doRequest(ctx context.Context, method, path string, contentType string, values url.Values, body io.Reader) (*http.Response, error) {
 	marker, retryable := c.lb.(badHostMarker)
+	// A lost response can mean a write already committed. Only replay reads.
+	// The unified /db/request endpoint can contain writes.
+	retryable = retryable && (method == http.MethodGet || path == queryPath)
 
 	// If the balancer can replace a failing host we may need to retry, which
 	// means the body must be replayable. Otherwise stream it through directly

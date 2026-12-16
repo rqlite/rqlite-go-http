@@ -1465,3 +1465,56 @@ func Test_RemoveNode_EscapesID(t *testing.T) {
 		t.Fatalf("id round-trip failed: want %q, got %q", id, parsed["id"])
 	}
 }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func Test_Client_WriteReplay(t *testing.T) {
+	for _, tc := range []struct {
+		method, path string
+		retry        bool
+	}{
+		{http.MethodPost, executePath, false},
+		{http.MethodPost, requestPath, false},
+		{http.MethodPost, loadPath, false},
+		{http.MethodPost, bootPath, false},
+		{http.MethodDelete, removePath, false},
+		{http.MethodPost, queryPath, true},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			lost := errors.New("response lost after processing request")
+			attempts := 0
+			transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				defer r.Body.Close()
+				body, err := io.ReadAll(r.Body)
+				if err != nil || string(body) != "payload" {
+					t.Errorf("body = %q, err = %v", body, err)
+				}
+				attempts++
+				if attempts == 1 {
+					return nil, lost
+				}
+				return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+			})
+			c, err := NewRoundRobinClient([]string{"http://one", "http://two"}, nil, 0, &http.Client{Transport: transport})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			resp, err := c.doRequest(t.Context(), tc.method, tc.path, "", nil, bytes.NewBufferString("payload"))
+			if resp != nil {
+				resp.Body.Close()
+			}
+			if tc.retry {
+				if err != nil || attempts != 2 {
+					t.Fatalf("read attempts = %d, err = %v", attempts, err)
+				}
+			} else if attempts != 1 || !errors.Is(err, lost) {
+				t.Fatalf("write attempts = %d, err = %v", attempts, err)
+			}
+		})
+	}
+}
