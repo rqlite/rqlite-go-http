@@ -284,3 +284,30 @@ func Test_ErrorsOptions(t *testing.T) {
 		})
 	}
 }
+
+func Test_DatabaseTimeoutOptions(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts func(time.Duration) any
+	}{
+		{"query", func(d time.Duration) any { return &QueryOptions{Timeout: time.Second, DBTimeout: d} }},
+		{"request", func(d time.Duration) any { return &RequestOptions{Timeout: time.Second, DBTimeout: d} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			values, err := makeURLValues(tc.opts(0))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if values.Get("timeout") != "1s" || values.Has("db_timeout") {
+				t.Fatalf("unexpected default database timeout: %v", values)
+			}
+			values, err = makeURLValues(tc.opts(250 * time.Millisecond))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if values.Get("timeout") != "1s" || values.Get("db_timeout") != "250ms" {
+				t.Fatalf("expected independent timeout and db_timeout, got %v", values)
+			}
+		})
+	}
+}

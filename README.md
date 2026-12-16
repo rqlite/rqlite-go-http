@@ -104,6 +104,12 @@ if !ok {
 // n now holds the parsed big integer.
 ```
 
+## Timeouts
+Use `Timeout` for request forwarding and for waiting on queued writes.
+Set `DBTimeout` on `QueryOptions` or `RequestOptions` to limit SQL execution
+for reads. rqlite ignores the database timeout if the batch contains a write.
+The Go context and HTTP client timeout independently limit how long the client waits.
+
 ## Handling errors
 A request can fail at two levels. Failures at the HTTP level, such as a node being unreachable or a `5xx` response, are always returned as a Go error. Failures at the database level, such as a constraint violation, are reported inside an HTTP `200` response. Call `Err()` on the response to check for them:
 

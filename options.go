@@ -117,8 +117,8 @@ type ExecuteOptions struct {
 	// always waits until the request has been applied to the database.
 	Wait bool `uvalue:"wait,omitempty"`
 
-	// Timeout after which if Wait is set, the system should respond with an error if
-	// the request has not been persisted.
+	// Timeout limits request forwarding and, with Queue and Wait, the wait
+	// for queued statements to be persisted.
 	Timeout time.Duration `uvalue:"timeout,omitempty"`
 
 	// RaftIndex requests that the Raft log index be included in the response.
@@ -132,8 +132,11 @@ type ExecuteOptions struct {
 
 // QueryOptions holds optional settings for /db/query requests.
 type QueryOptions struct {
-	// Timeout is applied at the database level.
+	// Timeout limits request forwarding.
 	Timeout time.Duration `uvalue:"timeout,omitempty"`
+
+	// DBTimeout limits SQL execution at the database level.
+	DBTimeout time.Duration `uvalue:"db_timeout,omitempty"`
 
 	// Pretty controls whether pretty-printed JSON should be returned.
 	Pretty bool `uvalue:"pretty,omitempty"`
@@ -167,12 +170,17 @@ type RequestOptions struct {
 	// Transaction indicates whether statements should be enclosed in a transaction.
 	Transaction bool `uvalue:"transaction,omitempty"`
 
-	// Timeout is applied at the database level.
-	Timeout     time.Duration `uvalue:"timeout,omitempty"`
-	Pretty      bool          `uvalue:"pretty,omitempty"`
-	Timings     bool          `uvalue:"timings,omitempty"`
-	Associative bool          `uvalue:"associative,omitempty"`
-	BlobAsArray bool          `uvalue:"blob_array,omitempty"`
+	// Timeout limits request forwarding.
+	Timeout time.Duration `uvalue:"timeout,omitempty"`
+
+	// DBTimeout limits SQL execution for read-only requests. If the batch
+	// contains any writes, rqlite ignores this timeout for the entire batch.
+	DBTimeout time.Duration `uvalue:"db_timeout,omitempty"`
+
+	Pretty      bool `uvalue:"pretty,omitempty"`
+	Timings     bool `uvalue:"timings,omitempty"`
+	Associative bool `uvalue:"associative,omitempty"`
+	BlobAsArray bool `uvalue:"blob_array,omitempty"`
 
 	Level               ReadConsistencyLevel `uvalue:"level,omitempty"`
 	LinearizableTimeout string               `uvalue:"linearizable_timeout,omitempty"`
