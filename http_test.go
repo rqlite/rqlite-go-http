@@ -1518,3 +1518,69 @@ func Test_Client_WriteReplay(t *testing.T) {
 		})
 	}
 }
+
+func Test_Client_CancellationPreservesHosts(t *testing.T) {
+	for _, mode := range []string{"before", "during", "expired"} {
+		t.Run(mode, func(t *testing.T) {
+			lb, err := NewRoundRobinBalancer([]string{"http://one", "http://two"}, nil, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			switch mode {
+			case "before":
+				cancel()
+			case "expired":
+				expired, stop := context.WithDeadline(ctx, time.Now().Add(-time.Second))
+				defer stop()
+				ctx = expired
+			}
+			calls := 0
+			transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				calls++
+				cancel()
+				if err := r.Context().Err(); err != nil {
+					return nil, err
+				}
+				return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+			})
+			c, err := NewClientWithLoadBalancer(lb, &http.Client{Transport: transport})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			_, err = c.Status(ctx)
+			if !errors.Is(err, ctx.Err()) || len(lb.Bad()) != 0 {
+				t.Errorf("err = %v, bad hosts = %v", err, lb.Bad())
+			}
+			want := 0
+			if mode == "during" {
+				want = 1
+			}
+			if calls != want {
+				t.Errorf("attempts = %d, want %d", calls, want)
+			}
+			if _, err := c.Status(t.Context()); err != nil {
+				t.Fatalf("next call: %v", err)
+			}
+		})
+	}
+}
+
+func Test_Client_TransportTimeoutCanFailOver(t *testing.T) {
+	attempts := 0
+	transport := roundTripFunc(func(*http.Request) (*http.Response, error) {
+		attempts++
+		return nil, context.DeadlineExceeded
+	})
+	c, err := NewRoundRobinClient([]string{"http://one", "http://two"}, nil, 0, &http.Client{Transport: transport})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_, err = c.Status(t.Context())
+	if attempts != 2 || !errors.Is(err, ErrNoHostsAvailable) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("attempts = %d, err = %v, timeout in chain = %v", attempts, err, errors.Is(err, context.DeadlineExceeded))
+	}
+}

@@ -925,6 +925,9 @@ func (c *Client) doPlainPostRequest(ctx context.Context, path string, values url
 
 // doRequest builds and executes an HTTP request, returning the response.
 func (c *Client) doRequest(ctx context.Context, method, path string, contentType string, values url.Values, body io.Reader) (*http.Response, error) {
+	if ctx == nil {
+		return nil, errors.New("nil context")
+	}
 	marker, retryable := c.lb.(badHostMarker)
 	// A lost response can mean a write already committed. Only replay reads.
 	// The unified /db/request endpoint can contain writes.
@@ -945,10 +948,13 @@ func (c *Client) doRequest(ctx context.Context, method, path string, contentType
 
 	var lastErr error
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		baseURL, err := c.lb.Next()
 		if err != nil {
 			if lastErr != nil {
-				return nil, fmt.Errorf("%w: %v", ErrNoHostsAvailable, lastErr)
+				return nil, fmt.Errorf("%w: %w", err, lastErr)
 			}
 			return nil, err
 		}
@@ -977,6 +983,11 @@ func (c *Client) doRequest(ctx context.Context, method, path string, contentType
 			return resp, nil
 		}
 
+		// A caller cancellation says nothing about the health of the host.
+		// A per-attempt transport timeout can still allow failover.
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		lastErr = err
 		if !retryable {
 			return nil, err
