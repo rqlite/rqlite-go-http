@@ -80,7 +80,7 @@ func wireParameter(value any) any {
 func (s *SQLStatement) UnmarshalJSON(data []byte) error {
 	var sql string
 	if err := json.Unmarshal(data, &sql); err == nil {
-		s.SQL = sql
+		*s = SQLStatement{SQL: sql}
 		return nil
 	}
 
@@ -90,6 +90,7 @@ func (s *SQLStatement) UnmarshalJSON(data []byte) error {
 	}
 
 	if len(arr) == 0 {
+		*s = SQLStatement{}
 		return nil
 	}
 
@@ -97,7 +98,7 @@ func (s *SQLStatement) UnmarshalJSON(data []byte) error {
 	if !ok {
 		return fmt.Errorf("expected string for SQL statement, got %T", arr[0])
 	}
-	s.SQL = sql
+	*s = SQLStatement{SQL: sql}
 
 	if len(arr) == 1 {
 		return nil

@@ -103,3 +103,26 @@ func Test_SQLStatement_ParameterPrecision(t *testing.T) {
 		}
 	}
 }
+
+func Test_SQLStatement_Reuse(t *testing.T) {
+	var stmt SQLStatement
+	for _, tc := range []struct {
+		body string
+		want SQLStatement
+	}{
+		{`["SELECT :a",{"a":"first"}]`, SQLStatement{SQL: "SELECT :a", NamedParams: map[string]any{"a": "first"}}},
+		{`["SELECT ?","second"]`, SQLStatement{SQL: "SELECT ?", PositionalParams: []any{"second"}}},
+		{`["SELECT :b",{"b":"third"}]`, SQLStatement{SQL: "SELECT :b", NamedParams: map[string]any{"b": "third"}}},
+		{`"SELECT 1"`, SQLStatement{SQL: "SELECT 1"}},
+		{`["SELECT ?","fourth"]`, SQLStatement{SQL: "SELECT ?", PositionalParams: []any{"fourth"}}},
+		{`["SELECT 2"]`, SQLStatement{SQL: "SELECT 2"}},
+		{`[]`, SQLStatement{}},
+	} {
+		if err := json.Unmarshal([]byte(tc.body), &stmt); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(stmt, tc.want) {
+			t.Errorf("after %s got %+v, want %+v", tc.body, stmt, tc.want)
+		}
+	}
+}
