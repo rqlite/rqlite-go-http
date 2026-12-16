@@ -1664,3 +1664,43 @@ func Test_Execute_Returning(t *testing.T) {
 		t.Fatalf("got %s, want %+v", data, want)
 	}
 }
+
+// restoringBalancer simulates health checks restoring failed hosts before
+// the next retry. Stop after two cycles so a regression cannot hang the test.
+type restoringBalancer struct {
+	hosts []*url.URL
+	next  int
+}
+
+func (b *restoringBalancer) Next() (*url.URL, error) {
+	if b.next == 2*len(b.hosts) {
+		return nil, ErrNoHostsAvailable
+	}
+	u := b.hosts[b.next%len(b.hosts)]
+	b.next++
+	return u, nil
+}
+
+func (*restoringBalancer) MarkBad(*url.URL) {}
+
+func Test_Client_RetryRestoredHost(t *testing.T) {
+	lb := &restoringBalancer{hosts: []*url.URL{{Scheme: "http", Host: "one"}, {Scheme: "http", Host: "two"}}}
+	failure := errors.New("connection failed")
+	var attempts []string
+	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		attempts = append(attempts, r.URL.Host)
+		return nil, failure
+	})
+	c, err := NewClientWithLoadBalancer(lb, &http.Client{Transport: transport})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_, err = c.Status(t.Context())
+	if !errors.Is(err, ErrNoHostsAvailable) || !errors.Is(err, failure) {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !reflect.DeepEqual(attempts, []string{"one", "two"}) {
+		t.Fatalf("expected one attempt per host, got %v", attempts)
+	}
+}

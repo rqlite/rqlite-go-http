@@ -959,6 +959,7 @@ func (c *Client) doRequest(ctx context.Context, method, path string, contentType
 	}
 
 	var lastErr error
+	var failed map[string]bool
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -969,6 +970,11 @@ func (c *Client) doRequest(ctx context.Context, method, path string, contentType
 				return nil, fmt.Errorf("%w: %w", err, lastErr)
 			}
 			return nil, err
+		}
+		// A health check can restore a failed host while this request is
+		// still retrying. Stop if the balancer starts repeating hosts.
+		if failed != nil && failed[baseURL.String()] {
+			return nil, fmt.Errorf("%w: %w", ErrNoHostsAvailable, lastErr)
 		}
 		fullURL := baseURL.JoinPath(path)
 		currValues := fullURL.Query()
@@ -1004,6 +1010,10 @@ func (c *Client) doRequest(ctx context.Context, method, path string, contentType
 		if !retryable {
 			return nil, err
 		}
+		if failed == nil {
+			failed = make(map[string]bool)
+		}
+		failed[baseURL.String()] = true
 		marker.MarkBad(baseURL)
 	}
 }
