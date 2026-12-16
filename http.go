@@ -155,10 +155,28 @@ type ExecuteResponse struct {
 // error is a *StatementError wrapped with the index of the failed statement, so
 // use errors.As to retrieve it.
 func (er *ExecuteResponse) Err() error {
-	if er.Error != "" {
-		return errors.New(er.Error)
+	return executeResponseError(er.Error, er.Results)
+}
+
+// LoadResponse represents the JSON returned by /db/load. A successful
+// binary restore can have no statement results.
+type LoadResponse struct {
+	Results []ExecuteResult `json:"results"`
+	Time    float64         `json:"time,omitempty"`
+	Error   string          `json:"error,omitempty"`
+}
+
+// Err returns the request error or the first statement error, as in
+// ExecuteResponse.Err. It returns nil if the load succeeded.
+func (lr *LoadResponse) Err() error {
+	return executeResponseError(lr.Error, lr.Results)
+}
+
+func executeResponseError(message string, results []ExecuteResult) error {
+	if message != "" {
+		return errors.New(message)
 	}
-	for i, result := range er.Results {
+	for i, result := range results {
 		if result.Error != nil {
 			return statementError(i, result.Error)
 		}
@@ -166,7 +184,7 @@ func (er *ExecuteResponse) Err() error {
 	return nil
 }
 
-// ExecuteResult is an element of ExecuteResponse.Results.
+// ExecuteResult is a statement result in an ExecuteResponse or LoadResponse.
 type ExecuteResult struct {
 	LastInsertID int64   `json:"last_insert_id"`
 	RowsAffected int64   `json:"rows_affected"`
@@ -755,18 +773,19 @@ func (c *Client) Backup(ctx context.Context, opts *BackupOptions) (io.ReadCloser
 
 // Load streams data from r into the node, to load or restore data. Load automatically
 // detects the format of the data, and can handle both plain text and SQLite binary data.
-// Load always returns database errors, regardless of the PromoteErrors setting.
 // opts may be nil, in which case default options are used.
-func (c *Client) Load(ctx context.Context, r io.Reader, opts *LoadOptions) error {
+// Check LoadResponse.Err for database errors. With PromoteErrors enabled,
+// Load returns the response and its database error together.
+func (c *Client) Load(ctx context.Context, r io.Reader, opts *LoadOptions) (*LoadResponse, error) {
 	params, err := makeURLValues(opts)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	first13 := make([]byte, 13)
 	n, err := io.ReadFull(r, first13)
 	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
-		return err
+		return nil, err
 	}
 	prefix := first13[:n]
 
@@ -777,20 +796,23 @@ func (c *Client) Load(ctx context.Context, r io.Reader, opts *LoadOptions) error
 		resp, err = c.doPlainPostRequest(ctx, loadPath, params, io.MultiReader(bytes.NewReader(prefix), r))
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("unexpected status code: %d, body: %s", resp.StatusCode, body)
+		return nil, fmt.Errorf("unexpected status code: %d, body: %s", resp.StatusCode, body)
 	}
-	// Some successful loads have an empty body. SQL loads can report errors
-	// in an execute response even when the HTTP status is 200.
-	var result ExecuteResponse
+
+	// Some successful loads have an empty body.
+	var result LoadResponse
 	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil && err != io.EOF {
-		return err
+		return nil, err
 	}
-	return result.Err()
+	if c.promoteErrors.Load() {
+		return &result, result.Err()
+	}
+	return &result, nil
 }
 
 // Boot streams a raw SQLite file into a single-node system, effectively initializing

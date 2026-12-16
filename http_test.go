@@ -866,7 +866,7 @@ func Test_ResponseErr(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			for _, resp := range []errResponse{&ExecuteResponse{}, &QueryResponse{}, &RequestResponse{}} {
+			for _, resp := range []errResponse{&ExecuteResponse{}, &LoadResponse{}, &QueryResponse{}, &RequestResponse{}} {
 				if err := json.Unmarshal([]byte(tt.body), resp); err != nil {
 					t.Fatalf("%T: unexpected error unmarshalling body: %v", resp, err)
 				}
@@ -978,7 +978,7 @@ func Test_Load_SQL(t *testing.T) {
 			t.Fatalf("posted data does not match.\nwant: %q\ngot:  %q", expectedData, postedData)
 		}
 
-		w.WriteHeader(http.StatusOK)
+		io.WriteString(w, `{"results":[{"rows_affected":0}],"time":0.25}`)
 	}))
 	defer server.Close()
 
@@ -987,9 +987,12 @@ func Test_Load_SQL(t *testing.T) {
 		t.Fatalf("unexpected error from NewClient: %v", err)
 	}
 	dataReader := bytes.NewReader(expectedData)
-	err = cl.Load(context.Background(), dataReader, nil)
+	resp, err := cl.Load(context.Background(), dataReader, nil)
 	if err != nil {
 		t.Fatalf("unexpected error calling Load: %v", err)
+	}
+	if resp == nil || resp.Err() != nil || resp.Time != 0.25 || len(resp.Results) != 1 {
+		t.Fatalf("unexpected SQL load response: %+v", resp)
 	}
 }
 
@@ -1032,9 +1035,12 @@ func Test_Load_Binary(t *testing.T) {
 		t.Fatalf("unexpected error from NewClient: %v", err)
 	}
 	dataReader := bytes.NewReader(expectedData)
-	err = cl.Load(context.Background(), dataReader, nil)
+	resp, err := cl.Load(context.Background(), dataReader, nil)
 	if err != nil {
 		t.Fatalf("unexpected error calling Load: %v", err)
+	}
+	if resp == nil || resp.Err() != nil || len(resp.Results) != 0 {
+		t.Fatalf("unexpected binary load response: %+v", resp)
 	}
 }
 
@@ -1395,7 +1401,7 @@ func Test_Load_StreamsBody(t *testing.T) {
 	}
 
 	cr := &countingReader{r: bytes.NewReader(payload)}
-	if err := cl.Load(context.Background(), cr, nil); err != nil {
+	if _, err := cl.Load(context.Background(), cr, nil); err != nil {
 		t.Fatal(err)
 	}
 	// 13 bytes are sniffed up front; everything after that should be streamed
@@ -1415,9 +1421,9 @@ func Test_Load_NonOKStatus(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = cl.Load(context.Background(), bytes.NewReader([]byte("CREATE TABLE t (x int)")), nil)
-	if err == nil {
-		t.Fatal("expected error for non-200 status")
+	resp, err := cl.Load(context.Background(), bytes.NewReader([]byte("CREATE TABLE t (x int)")), nil)
+	if err == nil || resp != nil {
+		t.Fatalf("expected nil response and error for non-200 status, got %+v, %v", resp, err)
 	}
 }
 
@@ -1591,9 +1597,10 @@ func Test_Load_ResponseErrors(t *testing.T) {
 	}{
 		{"request", `{"error":"not leader"}`, "not leader"},
 		{"legacy", `{"results":[{"error":"no such table"}]}`, "statement 0: no such table"},
-		{"structured", `{"results":[{},{"error_v2":{"message":"constraint failed","sqlite":{"code":19}}}]}`, "statement 1: constraint failed"},
+		{"structured", `{"results":[{"rows_affected":1},{"error_v2":{"message":"constraint failed","sqlite":{"code":19}}}]}`, "statement 1: constraint failed"},
 		{"success", `{"results":[{"rows_affected":1}]}`, ""},
 		{"empty", "", ""},
+		{"malformed", `{"results":[`, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1607,20 +1614,43 @@ func Test_Load_ResponseErrors(t *testing.T) {
 			defer c.Close()
 			for _, promote := range []bool{false, true} {
 				c.PromoteErrors(promote)
-				err := c.Load(t.Context(), bytes.NewBufferString("INSERT INTO t VALUES(1)"), nil)
-				if tc.want == "" {
-					if err != nil {
-						t.Fatal(err)
+				resp, err := c.Load(t.Context(), bytes.NewBufferString("INSERT INTO t VALUES(1)"), nil)
+				if tc.name == "malformed" {
+					if err == nil || resp != nil {
+						t.Fatalf("expected decoding error and nil response, got %+v, %v", resp, err)
 					}
 					continue
 				}
-				if err == nil || err.Error() != tc.want {
-					t.Errorf("promote=%v: got %v, want %q", promote, err, tc.want)
+				if resp == nil {
+					t.Fatalf("promote=%v: missing response, err = %v", promote, err)
+				}
+				respErr := resp.Err()
+				if tc.want == "" {
+					if err != nil || respErr != nil {
+						t.Fatalf("promote=%v: got errors %v, %v", promote, err, respErr)
+					}
+					continue
+				}
+				if respErr == nil || respErr.Error() != tc.want {
+					t.Errorf("resp.Err() = %v, want %q", respErr, tc.want)
+				}
+				if promote {
+					if err == nil || err.Error() != tc.want {
+						t.Errorf("promoted error = %v, want %q", err, tc.want)
+					}
+				} else if err != nil {
+					t.Errorf("unexpected error without promotion: %v", err)
 				}
 				if tc.name == "structured" {
 					var stmtErr *StatementError
-					if !errors.As(err, &stmtErr) || stmtErr.SQLite == nil || stmtErr.SQLite.Code != 19 {
-						t.Errorf("expected SQLite constraint error, got %v", err)
+					if !errors.As(respErr, &stmtErr) || stmtErr.SQLite == nil || stmtErr.SQLite.Code != 19 {
+						t.Fatalf("expected SQLite constraint error, got %v", respErr)
+					}
+					if len(resp.Results) != 2 || resp.Results[0].RowsAffected != 1 || resp.Results[1].Error != stmtErr {
+						t.Errorf("unexpected results: %+v", resp.Results)
+					}
+					if promote && !errors.Is(err, stmtErr) {
+						t.Errorf("promoted error lost statement error: %v", err)
 					}
 				}
 			}

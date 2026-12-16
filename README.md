@@ -80,6 +80,24 @@ func main() {
 
 For writes with a `RETURNING` clause, read `Columns`, `Types`, and `Values` on the corresponding `ExecuteResult`.
 
+## Restoring a database
+`Load` accepts an `io.Reader` containing a SQL dump or a SQLite database file.
+It returns a `*LoadResponse` and an error. Check `resp.Err()` for database
+errors unless you enabled `PromoteErrors(true)`.
+
+```go
+resp, err := client.Load(ctx, dump, nil)
+if err != nil {
+    log.Fatal(err)
+}
+if err := resp.Err(); err != nil {
+    log.Fatal(err)
+}
+```
+
+SQL loads can return statement results in `resp.Results`. A successful binary
+restore can return an empty result list.
+
 ## BLOB parameters
 Pass a `[]byte` as a positional or named parameter to bind a SQLite BLOB.
 An empty `[]byte{}` binds an empty BLOB and `[]byte(nil)` binds SQL NULL.
