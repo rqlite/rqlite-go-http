@@ -33,7 +33,7 @@ package main
 import (
 	"context"
 	"fmt"
-    "log"
+	"log"
 
 	rqlitehttp "github.com/rqlite/rqlite-go-http"
 )
@@ -54,20 +54,24 @@ func main() {
 		log.Fatal(err)
 	}
 
-	// Insert a record.
+	// Insert a record and return its generated ID.
 	resp, err = client.Execute(
 		context.Background(),
 		rqlitehttp.SQLStatements{
 			{
-				SQL:              "INSERT INTO foo(name) VALUES(?)",
+				SQL:              "INSERT INTO foo(name) VALUES(?) RETURNING id",
 				PositionalParams: []any{"fiona"},
 			},
 		},
+		nil,
 	)
 	if err != nil {
 		log.Fatal(err)
 	}
-	fmt.Printf("ExecuteResponse: %+v\n", resp)
+	if err := resp.Err(); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println("Inserted ID:", resp.GetExecuteResults()[0].Values[0][0])
 
 	// Query the newly created table
 	qResp, err := client.QuerySingle(context.Background(), "SELECT * FROM foo")
@@ -77,6 +81,22 @@ func main() {
 	fmt.Printf("QueryResponse: %+v\n", qResp)
 }
 ```
+
+## Statement results
+
+`Execute`, `Query`, and `Request` use the same result types. For a write with
+`RETURNING`, read the returned rows just as you would for a query. Check the
+row count before indexing if the statement can match zero rows.
+
+- By default, `resp.GetExecuteResults()` returns `[]StatementResult`. Each
+  result with rows has `Columns`, `Types`, and `Values`.
+- With `ExecuteOptions{Associative: true}`, use `resp.GetExecuteResultsAssoc()`.
+  It returns `[]StatementResultAssoc` with `Types` and `Rows` keyed by column name.
+
+The getter must match the requested format. Use `resp.GetExecuteResults()[i]`
+in place of the previous `resp.Results[i]`. Numeric row values use `json.Number`.
+The write metadata fields `LastInsertID` and `RowsAffected` are now `*int64`
+and are nil when rqlite omits them, including on statements with `RETURNING`.
 
 ## Load balancing
 
@@ -127,8 +147,8 @@ if err := resp.Err(); err != nil {
 ```
 
 With `client.PromoteErrors(true)`, `Load` returns the database error alongside
-the response, so checking `err` is sufficient. Both `Load` and `Execute` expose
-statement results as `[]StatementResult` in `resp.Results`. A successful binary
+the response, so checking `err` is sufficient. `Load` exposes SQL statement
+results as `[]StatementResult` in `resp.Results`. A successful binary
 restore can have no results.
 
 ## BLOB parameters

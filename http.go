@@ -89,12 +89,16 @@ func tlsClient(cfg *tls.Config) *http.Client {
 	}
 }
 
-// StatementResult describes the outcome of a SQL statement in an
-// ExecuteResponse or LoadResponse.
+// StatementResult is the default result of one SQL statement. Queries and
+// writes with RETURNING have columns and values. Other writes may report
+// a last insert ID and the number of affected rows.
 type StatementResult struct {
-	LastInsertID int64   `json:"last_insert_id"`
-	RowsAffected int64   `json:"rows_affected"`
-	Time         float64 `json:"time,omitempty"`
+	Columns      []string `json:"columns,omitempty"`
+	Types        []string `json:"types,omitempty"`
+	Values       [][]any  `json:"values,omitempty"`
+	LastInsertID *int64   `json:"last_insert_id,omitempty"`
+	RowsAffected *int64   `json:"rows_affected,omitempty"`
+	Time         float64  `json:"time,omitempty"`
 
 	// Error is set if the statement failed.
 	Error *StatementError `json:"error_v2,omitempty"`
@@ -114,6 +118,51 @@ func (r *StatementResult) UnmarshalJSON(data []byte) error {
 	r.Error = aux.merge(r.Error)
 	return nil
 }
+
+// StatementResultAssoc is a statement result with rows keyed by column name.
+// A write without RETURNING has nil Rows. A RETURNING clause that matches
+// no rows produces an empty slice.
+type StatementResultAssoc struct {
+	Types        map[string]string `json:"types,omitempty"`
+	Rows         []map[string]any  `json:"rows"`
+	LastInsertID *int64            `json:"last_insert_id,omitempty"`
+	RowsAffected *int64            `json:"rows_affected,omitempty"`
+	Time         float64           `json:"time,omitempty"`
+
+	// Error is set if the statement failed.
+	Error *StatementError `json:"error_v2,omitempty"`
+}
+
+// UnmarshalJSON implements json.Unmarshaler, accepting both the legacy and
+// structured error fields.
+func (r *StatementResultAssoc) UnmarshalJSON(data []byte) error {
+	type Alias StatementResultAssoc
+	aux := struct {
+		*Alias
+		legacyError
+	}{Alias: (*Alias)(r)}
+	if err := decodeUseNumber(data, &aux); err != nil {
+		return err
+	}
+	r.Error = aux.merge(r.Error)
+	return nil
+}
+
+// Each endpoint uses the same default and associative result formats.
+type (
+	ExecuteResult      = StatementResult
+	ExecuteResultAssoc = StatementResultAssoc
+	QueryResult        = StatementResult
+	QueryResultAssoc   = StatementResultAssoc
+	RequestResult      = StatementResult
+	RequestResultAssoc = StatementResultAssoc
+)
+
+// StatementResults holds either []StatementResult or []StatementResultAssoc.
+type StatementResults any
+
+// QueryResults is the original name for StatementResults.
+type QueryResults = StatementResults
 
 // StatementError describes why a statement failed.
 //
@@ -170,12 +219,14 @@ func statementError(i int, e *StatementError) error {
 }
 
 // ExecuteResponse represents the JSON returned by /db/execute.
+// Use GetExecuteResultsAssoc when requesting associative results and
+// GetExecuteResults otherwise.
 type ExecuteResponse struct {
-	Results        []StatementResult `json:"results"`
-	Time           float64           `json:"time,omitempty"`
-	Error          string            `json:"error,omitempty"`
-	SequenceNumber int64             `json:"sequence_number,omitempty"`
-	RaftIndex      int64             `json:"raft_index,omitempty"`
+	Results        StatementResults `json:"results"`
+	Time           float64          `json:"time,omitempty"`
+	Error          string           `json:"error,omitempty"`
+	SequenceNumber int64            `json:"sequence_number,omitempty"`
+	RaftIndex      int64            `json:"raft_index,omitempty"`
 }
 
 // Err returns the first error in the response, or nil if the request and every
@@ -184,6 +235,38 @@ type ExecuteResponse struct {
 // use errors.As to retrieve it.
 func (er *ExecuteResponse) Err() error {
 	return statementResponseError(er.Error, er.Results)
+}
+
+// GetExecuteResults returns default results. It panics for associative results.
+func (er *ExecuteResponse) GetExecuteResults() []ExecuteResult {
+	return er.Results.([]ExecuteResult)
+}
+
+// GetExecuteResultsAssoc returns associative results. It panics for default results.
+func (er *ExecuteResponse) GetExecuteResultsAssoc() []ExecuteResultAssoc {
+	return er.Results.([]ExecuteResultAssoc)
+}
+
+// UnmarshalJSON implements json.Unmarshaler for ExecuteResponse.
+func (er *ExecuteResponse) UnmarshalJSON(data []byte) error {
+	return er.decode(data, false)
+}
+
+func (er *ExecuteResponse) decode(data []byte, associative bool) error {
+	type Alias ExecuteResponse
+	aux := struct {
+		Results json.RawMessage `json:"results"`
+		*Alias
+	}{Alias: (*Alias)(er)}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	results, err := decodeResults(aux.Results, associative)
+	if err != nil {
+		return err
+	}
+	er.Results = results
+	return nil
 }
 
 // LoadResponse represents the JSON returned by /db/load. A successful
@@ -200,139 +283,67 @@ func (lr *LoadResponse) Err() error {
 	return statementResponseError(lr.Error, lr.Results)
 }
 
-func statementResponseError(message string, results []StatementResult) error {
+func statementResponseError(message string, results StatementResults) error {
 	if message != "" {
 		return errors.New(message)
 	}
-	for i, result := range results {
-		if result.Error != nil {
-			return statementError(i, result.Error)
+	switch v := results.(type) {
+	case []StatementResult:
+		for i := range v {
+			if v[i].Error != nil {
+				return statementError(i, v[i].Error)
+			}
+		}
+	case []StatementResultAssoc:
+		for i := range v {
+			if v[i].Error != nil {
+				return statementError(i, v[i].Error)
+			}
 		}
 	}
 	return nil
 }
-
-// ExecuteResult is the original name for StatementResult.
-type ExecuteResult = StatementResult
-
-// QueryResults is a placeholder for either []QueryResult or []QueryResultAssoc.
-type QueryResults any
 
 // QueryResponse represents the JSON returned by /db/query.
-//
-// To access the results, type assert QueryResponse.Results to either []QueryResult or
-// []QueryResultAssoc checking the type at runtime, or if you know the type in advance,
-// use GetQueryResults or GetQueryResultsAssoc.
+// Use GetQueryResultsAssoc when requesting associative results and
+// GetQueryResults otherwise.
 type QueryResponse struct {
-	Results   QueryResults `json:"results"`
-	Time      float64      `json:"time,omitempty"`
-	Error     string       `json:"error,omitempty"`
-	RaftIndex int64        `json:"raft_index,omitempty"`
+	Results   StatementResults `json:"results"`
+	Time      float64          `json:"time,omitempty"`
+	Error     string           `json:"error,omitempty"`
+	RaftIndex int64            `json:"raft_index,omitempty"`
 }
 
-// QueryResult is an element of QueryResponse.Results. This is the default form
-// returned by rqlite.
-type QueryResult struct {
-	Columns []string `json:"columns"`
-	Types   []string `json:"types"`
-	Values  [][]any  `json:"values"`
-	Time    float64  `json:"time,omitempty"`
-
-	// Error is set if the statement failed.
-	Error *StatementError `json:"error_v2,omitempty"`
-}
-
-// UnmarshalJSON implements json.Unmarshaler, accepting both the legacy and
-// structured error fields.
-func (r *QueryResult) UnmarshalJSON(data []byte) error {
-	type Alias QueryResult
-	aux := struct {
-		*Alias
-		legacyError
-	}{Alias: (*Alias)(r)}
-	if err := decodeUseNumber(data, &aux); err != nil {
-		return err
-	}
-	r.Error = aux.merge(r.Error)
-	return nil
-}
-
-// QueryResultAssoc is an element of QueryResponse.Results, but in an associative form.
-// This is returned by rqlite when the "associative" form is requested.
-type QueryResultAssoc struct {
-	Types map[string]string `json:"types"`
-	Rows  []map[string]any  `json:"rows"`
-	Time  float64           `json:"time,omitempty"`
-
-	// Error is set if the statement failed.
-	Error *StatementError `json:"error_v2,omitempty"`
-}
-
-// UnmarshalJSON implements json.Unmarshaler, accepting both the legacy and
-// structured error fields.
-func (r *QueryResultAssoc) UnmarshalJSON(data []byte) error {
-	type Alias QueryResultAssoc
-	aux := struct {
-		*Alias
-		legacyError
-	}{Alias: (*Alias)(r)}
-	if err := decodeUseNumber(data, &aux); err != nil {
-		return err
-	}
-	r.Error = aux.merge(r.Error)
-	return nil
-}
-
-// Err returns the first error in the response, or nil if the request and every
-// statement succeeded. A request-level error is returned as is. A statement-level
-// error is a *StatementError wrapped with the index of the failed statement, so
-// use errors.As to retrieve it.
+// Err returns the request error or the first statement error, as in ExecuteResponse.Err.
 func (qr *QueryResponse) Err() error {
-	if qr.Error != "" {
-		return errors.New(qr.Error)
-	}
-	switch v := qr.Results.(type) {
-	case []QueryResult:
-		for i, result := range v {
-			if result.Error != nil {
-				return statementError(i, result.Error)
-			}
-		}
-	case []QueryResultAssoc:
-		for i, result := range v {
-			if result.Error != nil {
-				return statementError(i, result.Error)
-			}
-		}
-	}
-	return nil
+	return statementResponseError(qr.Error, qr.Results)
 }
 
-// GetQueryResults returns the results as a slice of QueryResult. This can be convenient
-// when the caller knows the type of the results in advance. If the results are not a
-// slice of QueryResult, a panic will occur.
+// GetQueryResults returns default results. It panics for associative results.
 func (qr *QueryResponse) GetQueryResults() []QueryResult {
 	return qr.Results.([]QueryResult)
 }
 
-// GetQueryResultsAssoc returns the results as a slice of QueryResultAssoc. This can be
-// convenient when the caller knows the type of the results in advance. If the results
-// are not a slice of QueryResultAssoc, a panic will occur.
+// GetQueryResultsAssoc returns associative results. It panics for default results.
 func (qr *QueryResponse) GetQueryResultsAssoc() []QueryResultAssoc {
 	return qr.Results.([]QueryResultAssoc)
 }
 
 // UnmarshalJSON implements the json.Unmarshaler interface for QueryResponse.
 func (qr *QueryResponse) UnmarshalJSON(data []byte) error {
+	return qr.decode(data, false)
+}
+
+func (qr *QueryResponse) decode(data []byte, associative bool) error {
 	type Alias QueryResponse
-	aux := &struct {
+	aux := struct {
 		Results json.RawMessage `json:"results"`
 		*Alias
 	}{Alias: (*Alias)(qr)}
-	if err := decodeUseNumber(data, aux); err != nil {
+	if err := json.Unmarshal(data, &aux); err != nil {
 		return err
 	}
-	results, err := decodeResults[QueryResult, QueryResultAssoc](aux.Results)
+	results, err := decodeResults(aux.Results, associative)
 	if err != nil {
 		return err
 	}
@@ -341,128 +352,32 @@ func (qr *QueryResponse) UnmarshalJSON(data []byte) error {
 }
 
 // RequestResponse represents the JSON returned by /db/request.
-type RequestResponse struct {
-	Results   any     `json:"results"`
-	Time      float64 `json:"time,omitempty"`
-	Error     string  `json:"error,omitempty"`
-	RaftIndex int64   `json:"raft_index,omitempty"`
-}
+// Use GetRequestResultsAssoc when requesting associative results and
+// GetRequestResults otherwise.
+type RequestResponse QueryResponse
 
-// RequestResult is an element of RequestResponse.Results.
-// It may include either Query-like results, Execute-like results, or both.
-type RequestResult struct {
-	// Same fields as QueryResult plus StatementResult fields.
-	// If read-only, LastInsertID and RowsAffected would be empty;
-	// if write-only, Columns and Values would be empty.
-	Columns      []string `json:"columns"`
-	Types        []string `json:"types"`
-	Values       [][]any  `json:"values"`
-	LastInsertID *int64   `json:"last_insert_id"`
-	RowsAffected *int64   `json:"rows_affected"`
-	Time         float64  `json:"time,omitempty"`
-
-	// Error is set if the statement failed.
-	Error *StatementError `json:"error_v2,omitempty"`
-}
-
-// UnmarshalJSON implements json.Unmarshaler, accepting both the legacy and
-// structured error fields.
-func (r *RequestResult) UnmarshalJSON(data []byte) error {
-	type Alias RequestResult
-	aux := struct {
-		*Alias
-		legacyError
-	}{Alias: (*Alias)(r)}
-	if err := decodeUseNumber(data, &aux); err != nil {
-		return err
-	}
-	r.Error = aux.merge(r.Error)
-	return nil
-}
-
-// RequestResultAssoc is an element of RequestResponse.Results, but in an associative form.
-// It may include Query-like results, Execute-like results, or both.
-type RequestResultAssoc struct {
-	Types        map[string]string `json:"types"`
-	Rows         []map[string]any  `json:"rows"`
-	LastInsertID *int64            `json:"last_insert_id"`
-	RowsAffected *int64            `json:"rows_affected"`
-	Time         float64           `json:"time,omitempty"`
-
-	// Error is set if the statement failed.
-	Error *StatementError `json:"error_v2,omitempty"`
-}
-
-// UnmarshalJSON implements json.Unmarshaler, accepting both the legacy and
-// structured error fields.
-func (r *RequestResultAssoc) UnmarshalJSON(data []byte) error {
-	type Alias RequestResultAssoc
-	aux := struct {
-		*Alias
-		legacyError
-	}{Alias: (*Alias)(r)}
-	if err := decodeUseNumber(data, &aux); err != nil {
-		return err
-	}
-	r.Error = aux.merge(r.Error)
-	return nil
-}
-
-// GetRequestResults returns the results as a slice of RequestResult. This can be convenient
-// when the caller does not know the type of the results in advance. If the results are not
-// a slice of RequestResult, a panic will occur.
+// GetRequestResults returns default results. It panics for associative results.
 func (rr *RequestResponse) GetRequestResults() []RequestResult {
 	return rr.Results.([]RequestResult)
 }
 
-// GetRequestResultsAssoc returns the results as a slice of RequestResultAssoc. This can be
-// convenient when the caller does not know the type of the results in advance. If the results
-// are not a slice of RequestResultAssoc, a panic will occur.
+// GetRequestResultsAssoc returns associative results. It panics for default results.
 func (rr *RequestResponse) GetRequestResultsAssoc() []RequestResultAssoc {
 	return rr.Results.([]RequestResultAssoc)
 }
 
-// Err returns the first error in the response, or nil if the request and every
-// statement succeeded. A request-level error is returned as is. A statement-level
-// error is a *StatementError wrapped with the index of the failed statement, so
-// use errors.As to retrieve it.
+// Err returns the request error or the first statement error, as in ExecuteResponse.Err.
 func (rr *RequestResponse) Err() error {
-	if rr.Error != "" {
-		return errors.New(rr.Error)
-	}
-	switch v := rr.Results.(type) {
-	case []RequestResult:
-		for i, result := range v {
-			if result.Error != nil {
-				return statementError(i, result.Error)
-			}
-		}
-	case []RequestResultAssoc:
-		for i, result := range v {
-			if result.Error != nil {
-				return statementError(i, result.Error)
-			}
-		}
-	}
-	return nil
+	return statementResponseError(rr.Error, rr.Results)
 }
 
-// UnmarshalJSON implements the json.Unmarshaler interface for RequestResponse.
+// UnmarshalJSON implements json.Unmarshaler for RequestResponse.
 func (rr *RequestResponse) UnmarshalJSON(data []byte) error {
-	type Alias RequestResponse
-	aux := &struct {
-		Results json.RawMessage `json:"results"`
-		*Alias
-	}{Alias: (*Alias)(rr)}
-	if err := decodeUseNumber(data, aux); err != nil {
-		return err
-	}
-	results, err := decodeResults[RequestResult, RequestResultAssoc](aux.Results)
-	if err != nil {
-		return err
-	}
-	rr.Results = results
-	return nil
+	return rr.decode(data, false)
+}
+
+func (rr *RequestResponse) decode(data []byte, associative bool) error {
+	return (*QueryResponse)(rr).decode(data, associative)
 }
 
 // decodeUseNumber JSON-decodes data into out using json.Number for numeric values.
@@ -472,21 +387,23 @@ func decodeUseNumber(data []byte, out any) error {
 	return dec.Decode(out)
 }
 
-// decodeResults attempts to decode a results payload into either []Default or
-// []Assoc, in that order, returning the first that succeeds.
-func decodeResults[Default, Assoc any](data json.RawMessage) (any, error) {
+// decodeResults honors the requested format even for write-only and error-only
+// batches. When unmarshaling without request options, try the default form first.
+func decodeResults(data json.RawMessage, associative bool) (StatementResults, error) {
 	if len(data) == 0 {
-		return nil, nil
+		data = json.RawMessage("null")
 	}
-	var def []Default
-	if err := decodeUseNumber(data, &def); err == nil {
-		return def, nil
+	if !associative {
+		var results []StatementResult
+		if err := decodeUseNumber(data, &results); err == nil {
+			return results, nil
+		}
 	}
-	var assoc []Assoc
-	if err := decodeUseNumber(data, &assoc); err == nil {
-		return assoc, nil
+	var results []StatementResultAssoc
+	if err := decodeUseNumber(data, &results); err != nil {
+		return nil, err
 	}
-	return nil, fmt.Errorf("unable to unmarshal results into either []%T or []%T", *new(Default), *new(Assoc))
+	return results, nil
 }
 
 const (
@@ -629,9 +546,7 @@ func (c *Client) Execute(ctx context.Context, statements SQLStatements, opts *Ex
 	}
 
 	var executeResp ExecuteResponse
-	execRespDec := json.NewDecoder(bytes.NewReader(respBody))
-	execRespDec.UseNumber()
-	if err := execRespDec.Decode(&executeResp); err != nil {
+	if err := executeResp.decode(respBody, queryParams.Has("associative")); err != nil {
 		return nil, err
 	}
 
@@ -680,9 +595,7 @@ func (c *Client) Query(ctx context.Context, statements SQLStatements, opts *Quer
 	}
 
 	var queryResponse QueryResponse
-	dec := json.NewDecoder(bytes.NewReader(respBody))
-	dec.UseNumber()
-	if err := dec.Decode(&queryResponse); err != nil {
+	if err := queryResponse.decode(respBody, queryParams.Has("associative")); err != nil {
 		return nil, err
 	}
 	if c.promoteErrors.Load() {
@@ -732,9 +645,7 @@ func (c *Client) Request(ctx context.Context, statements SQLStatements, opts *Re
 	}
 
 	var reqResp RequestResponse
-	dec := json.NewDecoder(bytes.NewReader(respBody))
-	dec.UseNumber()
-	if err := dec.Decode(&reqResp); err != nil {
+	if err := reqResp.decode(respBody, reqParams.Has("associative")); err != nil {
 		return nil, err
 	}
 	if c.promoteErrors.Load() {

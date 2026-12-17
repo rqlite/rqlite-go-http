@@ -192,6 +192,120 @@ func Test_Execute(t *testing.T) {
 	}
 }
 
+// Test_Execute_Returning checks write metadata, a returned ID above 2^53,
+// and a RETURNING clause with no matches in both result formats.
+func Test_Execute_Returning(t *testing.T) {
+	id, count := int64(9007199254740992), int64(1)
+	stmts := NewSQLStatementsFromStrings([]string{
+		"INSERT INTO t(id) VALUES(9007199254740992)",
+		"INSERT INTO t DEFAULT VALUES RETURNING id",
+		"UPDATE t SET id = 1 WHERE id = 0 RETURNING id",
+	})
+	for _, tt := range []struct {
+		name        string
+		associative bool
+		body        string
+		want        StatementResults
+	}{
+		{
+			name: "default",
+			body: `{"results":[
+				{"last_insert_id":9007199254740992,"rows_affected":1},
+				{"columns":["id"],"types":["integer"],"values":[[9007199254740993]]},
+				{"columns":["id"],"types":["integer"]}
+			]}`,
+			want: []StatementResult{
+				{LastInsertID: &id, RowsAffected: &count},
+				{Columns: []string{"id"}, Types: []string{"integer"}, Values: [][]any{{json.Number("9007199254740993")}}},
+				{Columns: []string{"id"}, Types: []string{"integer"}},
+			},
+		},
+		{
+			name:        "associative",
+			associative: true,
+			body: `{"results":[
+				{"last_insert_id":9007199254740992,"rows_affected":1,"rows":null},
+				{"types":{"id":"integer"},"rows":[{"id":9007199254740993}]},
+				{"types":{"id":"integer"},"rows":[]}
+			]}`,
+			want: []StatementResultAssoc{
+				{LastInsertID: &id, RowsAffected: &count},
+				{Types: map[string]string{"id": "integer"}, Rows: []map[string]any{{"id": json.Number("9007199254740993")}}},
+				{Types: map[string]string{"id": "integer"}, Rows: []map[string]any{}},
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				wantQuery := ""
+				if tt.associative {
+					wantQuery = "associative=true"
+				}
+				if r.URL.RawQuery != wantQuery {
+					t.Errorf("got query %q, want %q", r.URL.RawQuery, wantQuery)
+				}
+				io.WriteString(w, tt.body)
+			}))
+			defer server.Close()
+			c, err := NewClient(server.URL, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			resp, err := c.Execute(t.Context(), stmts, &ExecuteOptions{Associative: tt.associative})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(resp.Results, tt.want) {
+				t.Fatalf("got %#v, want %#v", resp.Results, tt.want)
+			}
+		})
+	}
+}
+
+// Test_AssociativeWithoutColumns checks that write metadata and statement
+// errors still use the requested result format when no columns are returned.
+func Test_AssociativeWithoutColumns(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == queryPath {
+			io.WriteString(w, `{"results":[{"error":"no such table: t"}]}`)
+			return
+		}
+		io.WriteString(w, `{"results":[{"rows_affected":1,"rows":null}]}`)
+	}))
+	defer server.Close()
+	c, err := NewClient(server.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.PromoteErrors(true)
+
+	stmts := NewSQLStatementsFromStrings([]string{"INSERT INTO t DEFAULT VALUES"})
+	exec, err := c.Execute(t.Context(), stmts, &ExecuteOptions{Associative: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := c.Request(t.Context(), stmts, &RequestOptions{Associative: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, results := range [][]StatementResultAssoc{exec.GetExecuteResultsAssoc(), req.GetRequestResultsAssoc()} {
+		if len(results) != 1 || results[0].RowsAffected == nil || *results[0].RowsAffected != 1 {
+			t.Fatalf("unexpected write results: %+v", results)
+		}
+	}
+
+	query, err := c.Query(t.Context(), NewSQLStatementsFromStrings([]string{"SELECT * FROM t"}), &QueryOptions{Associative: true})
+	var stmtErr *StatementError
+	if !errors.As(err, &stmtErr) {
+		t.Fatalf("expected promoted statement error, got %v", err)
+	}
+	if results := query.GetQueryResultsAssoc(); len(results) != 1 || results[0].Error != stmtErr {
+		t.Fatalf("unexpected query results: %+v", results)
+	}
+}
+
 func Test_Query(t *testing.T) {
 	tests := []struct {
 		name         string
@@ -912,7 +1026,7 @@ func Test_ResponseErr_Associative(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			for _, resp := range []errResponse{&QueryResponse{}, &RequestResponse{}} {
+			for _, resp := range []errResponse{&ExecuteResponse{}, &QueryResponse{}, &RequestResponse{}} {
 				if err := json.Unmarshal([]byte(tt.body), resp); err != nil {
 					t.Fatalf("%T: unexpected error unmarshalling body: %v", resp, err)
 				}

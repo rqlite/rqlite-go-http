@@ -271,14 +271,15 @@ func Test_EndToEnd_StatementErrors(t *testing.T) {
 				}), &ExecuteOptions{Errors: f.format})
 				checkPromoted(t, err, promote, 1, f.sqlite)
 				checkErr(t, execResp.Err(), 1, f.sqlite)
-				if len(execResp.Results) != 2 {
-					t.Fatalf("Expected 2 execute results, got %d", len(execResp.Results))
+				execResults := execResp.GetExecuteResults()
+				if len(execResults) != 2 {
+					t.Fatalf("Expected 2 execute results, got %d", len(execResults))
 				}
-				if execResp.Results[0].Error != nil {
-					t.Fatalf("Unexpected error on first execute result: %v", execResp.Results[0].Error)
+				if execResults[0].Error != nil {
+					t.Fatalf("Unexpected error on first execute result: %v", execResults[0].Error)
 				}
-				if execResp.Results[1].Error == nil || execResp.Results[1].Error.Message != missing {
-					t.Fatalf("Unexpected error on second execute result: %v", execResp.Results[1].Error)
+				if execResults[1].Error == nil || execResults[1].Error.Message != missing {
+					t.Fatalf("Unexpected error on second execute result: %v", execResults[1].Error)
 				}
 
 				// Query: a bad statement, in both result forms.
