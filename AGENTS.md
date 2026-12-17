@@ -40,18 +40,18 @@ and uses only the standard library. Keep public examples in `README.md` and
 
 ## Retries, streaming, and concurrency
 
-- `NewClient` uses a single-host loopback balancer. In `doRequest`, balancers
-  implementing `MarkBad` enable body buffering for replay and failover on
-  `http.Client.Do` errors. HTTP status codes are handled by endpoint methods.
-  Be careful extending retries because a write may already have taken effect.
-- Keep `Load` and `Boot` streaming for non-retrying clients. `Load` reads up to
+- `NewClient` uses a single-host loopback balancer. `doRequest` ranges over
+  one `Hosts()` iterator per request. Only GET and `/db/query` can fail over.
+  A write may have committed even if its response was lost.
+- Keep `Load` and `Boot` streaming. `Load` reads up to
   13 bytes to detect SQLite and puts them back with `io.MultiReader`. Close
   response bodies in the client except on successful `Backup`, where the caller
   owns the returned `io.ReadCloser`.
-- Keep shared state safe for concurrent use. In `balancers.go`, round-robin and
-  random balancers run background checks only with a checker and a positive
-  interval. Run callbacks outside locks. Keep `Close` idempotent and wait for
-  workers to exit. `Client.Close` delegates to `LoadBalancerCloser`.
+- In `balancers.go`, round-robin and random balancers share a host pool.
+  Snapshot eligible hosts under lock and release it before yielding. Check
+  cooldowns on demand. Use `testing/synctest` for clock-based tests. Caller
+  cancellation, timeouts and HTTP status codes must not mark hosts bad.
+  `Client.Close` delegates to custom balancers implementing `LoadBalancerCloser`.
 
 ## Verification
 
