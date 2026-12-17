@@ -110,6 +110,26 @@ Custom balancers now implement `Hosts() iter.Seq[*url.URL]` and
 `MarkBad(*url.URL)`. Each iterator must finish after yielding each eligible
 URL at most once. The built-in constructors no longer take a health checker.
 
+## Restoring a database
+
+`Load` accepts a SQL dump or a SQLite database file as an `io.Reader` and
+returns `(*LoadResponse, error)`. A SQL restore can fail even when the server
+returns HTTP 200. Check both errors when using the default client settings.
+
+```go
+resp, err := client.Load(ctx, dump, nil)
+if err != nil {
+    log.Fatal(err)
+}
+if err := resp.Err(); err != nil {
+    log.Fatal(err)
+}
+```
+
+With `client.PromoteErrors(true)`, `Load` returns the database error alongside
+the response, so checking `err` is sufficient. SQL loads can include statement
+results in `resp.Results`. A successful binary restore can have no results.
+
 ## Handling numbers
 When handling a JSON response from rqlite which a number, this library stores it as a [`json.Number`](https://pkg.go.dev/encoding/json#Number). This avoids precision loss. You can then convert it to the type your schema expects. For example, if you expect an `int64`:
 
