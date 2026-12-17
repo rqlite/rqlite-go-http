@@ -27,11 +27,13 @@ func main() {
 		panic(err)
 	}
 
-	// Insert a record.
-	resp, err = client.ExecuteSingle(context.Background(), "INSERT INTO foo(name) VALUES(?)", "fiona")
+	// Insert a record and return its generated ID.
+	resp, err = client.ExecuteSingle(context.Background(), "INSERT INTO foo(name) VALUES(?) RETURNING id", "fiona")
 	if err != nil {
 		panic(err)
 	}
+	fmt.Println("Inserted ID:", resp.GetExecuteResults()[0].Values[0][0])
+
 	// Insert a second record with full control.
 	resp, err = client.Execute(
 		context.Background(),

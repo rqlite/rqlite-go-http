@@ -109,6 +109,9 @@ type ExecuteOptions struct {
 	// Timings requests timing information.
 	Timings bool `uvalue:"timings,omitempty"`
 
+	// Associative requests RETURNING rows keyed by column name.
+	Associative bool `uvalue:"associative,omitempty"`
+
 	// Queue requests that the statement be queued
 	Queue bool `uvalue:"queue,omitempty"`
 
