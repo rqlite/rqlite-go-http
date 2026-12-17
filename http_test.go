@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -1315,7 +1316,7 @@ func Test_RoundRobinClient_RoundRobins(t *testing.T) {
 	}))
 	defer s2.Close()
 
-	c, err := NewRoundRobinClient([]string{s1.URL, s2.URL}, nil, 0, nil)
+	c, err := NewRoundRobinClient([]string{s1.URL, s2.URL}, 0, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1343,11 +1344,10 @@ func Test_Client_RetriesBadHost(t *testing.T) {
 	}))
 	defer good.Close()
 
-	lb, err := NewRoundRobinBalancer([]string{badURL, good.URL}, nil, 0)
+	lb, err := NewRoundRobinBalancer([]string{badURL, good.URL}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer lb.Close()
 
 	c, err := NewClientWithLoadBalancer(lb, nil)
 	if err != nil {
@@ -1361,6 +1361,36 @@ func Test_Client_RetriesBadHost(t *testing.T) {
 
 	if len(lb.Bad()) != 1 {
 		t.Fatalf("expected 1 bad host, got %d", len(lb.Bad()))
+	}
+}
+
+func Test_Client_DoesNotReplayWrite(t *testing.T) {
+	var writes atomic.Int32
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, err := io.Copy(io.Discard, r.Body); err != nil {
+			t.Error(err)
+			return
+		}
+		if writes.Add(1) == 1 {
+			// Simulate a committed write whose response never reaches the client.
+			panic(http.ErrAbortHandler)
+		}
+		io.WriteString(w, `{"results":[{"rows_affected":1}]}`)
+	})
+	first := httptest.NewServer(handler)
+	defer first.Close()
+	second := httptest.NewServer(handler)
+	defer second.Close()
+
+	c, err := NewRoundRobinClient([]string{first.URL, second.URL}, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	_, err = c.ExecuteSingle(t.Context(), "INSERT INTO foo VALUES (1)")
+	if got := writes.Load(); got != 1 || err == nil {
+		t.Fatalf("expected one write and a transport error, got %d writes and error %v", got, err)
 	}
 }
 
@@ -1464,4 +1494,146 @@ func Test_RemoveNode_EscapesID(t *testing.T) {
 	if parsed["id"] != id {
 		t.Fatalf("id round-trip failed: want %q, got %q", id, parsed["id"])
 	}
+}
+
+// Test_Client_CancellationPreservesHosts checks that a canceled or expired
+// context stops retries and leaves all hosts available for the next call.
+func Test_Client_CancellationPreservesHosts(t *testing.T) {
+	for _, mode := range []string{"before", "during", "expired"} {
+		t.Run(mode, func(t *testing.T) {
+			lb, err := NewRoundRobinBalancer([]string{"http://one", "http://two"}, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			wantCalls := 0
+			switch mode {
+			case "before":
+				cancel()
+			case "during":
+				wantCalls = 1
+			case "expired":
+				expired, stop := context.WithDeadline(ctx, time.Now().Add(-time.Second))
+				defer stop()
+				ctx = expired
+			}
+			calls := 0
+			transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				calls++
+				cancel()
+				if err := r.Context().Err(); err != nil {
+					return nil, err
+				}
+				return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+			})
+			c, err := NewClientWithLoadBalancer(lb, &http.Client{Transport: transport})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			_, err = c.Status(ctx)
+			if !errors.Is(err, ctx.Err()) || len(lb.Bad()) != 0 || calls != wantCalls {
+				t.Errorf("err = %v, bad hosts = %v, attempts = %d, want %d", err, lb.Bad(), calls, wantCalls)
+			}
+			if _, err := c.Status(t.Context()); err != nil {
+				t.Fatalf("next call: %v", err)
+			}
+		})
+	}
+}
+
+// Test_Client_QueryFailover verifies that the client resends the full query
+// to the next host after a transport timeout without marking any host bad.
+func Test_Client_QueryFailover(t *testing.T) {
+	var attempts []string
+	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		defer r.Body.Close()
+		body, err := io.ReadAll(r.Body)
+		if err != nil || string(body) != `["SELECT 1"]` {
+			t.Fatalf("query body = %s, err = %v", body, err)
+		}
+		attempts = append(attempts, r.URL.Host)
+		if r.URL.Host != "three" {
+			return nil, context.DeadlineExceeded
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewBufferString(`{"results":[]}`))}, nil
+	})
+	lb, err := NewRoundRobinBalancer([]string{"http://one", "http://two", "http://three"}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := NewClientWithLoadBalancer(lb, &http.Client{Transport: transport})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if _, err := c.QuerySingle(t.Context(), "SELECT 1"); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(attempts, []string{"one", "two", "three"}) || len(lb.Bad()) != 0 {
+		t.Fatalf("attempts=%v bad=%v", attempts, lb.Bad())
+	}
+}
+
+// Test_Client_HostExhaustion checks that a failed write is never replayed
+// and that read failures preserve the last dial error when hosts run out.
+func Test_Client_HostExhaustion(t *testing.T) {
+	lb, err := NewRoundRobinBalancer([]string{"http://one", "http://two"}, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	attempts := 0
+	failure := &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}
+	transport := roundTripFunc(func(*http.Request) (*http.Response, error) {
+		attempts++
+		return nil, failure
+	})
+	c, err := NewClientWithLoadBalancer(lb, &http.Client{Transport: transport})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	// A unified request may write. Exclude the failed host without replaying it.
+	_, err = c.RequestSingle(t.Context(), "INSERT INTO foo VALUES(1)")
+	if !errors.Is(err, failure) || errors.Is(err, ErrNoHostsAvailable) || attempts != 1 || len(lb.Bad()) != 1 {
+		t.Fatalf("write: err=%v attempts=%d bad=%v", err, attempts, lb.Bad())
+	}
+	_, err = c.Status(t.Context())
+	if !errors.Is(err, failure) || !errors.Is(err, ErrNoHostsAvailable) || attempts != 2 {
+		t.Fatalf("last host failed: err=%v attempts=%d", err, attempts)
+	}
+	_, err = c.Status(t.Context())
+	if err != ErrNoHostsAvailable || attempts != 2 {
+		t.Fatalf("empty pool: err=%v attempts=%d", err, attempts)
+	}
+}
+
+// Test_Client_HTTPFailurePreservesHost verifies that an HTTP 503 response
+// returns an error without triggering a retry or marking the host bad.
+func Test_Client_HTTPFailurePreservesHost(t *testing.T) {
+	lb, err := NewRoundRobinBalancer([]string{"http://one", "http://two"}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	attempts := 0
+	transport := roundTripFunc(func(*http.Request) (*http.Response, error) {
+		attempts++
+		return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: http.NoBody}, nil
+	})
+	c, err := NewClientWithLoadBalancer(lb, &http.Client{Transport: transport})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_, err = c.Status(t.Context())
+	if err == nil || attempts != 1 || len(lb.Bad()) != 0 {
+		t.Fatalf("err=%v attempts=%d bad=%v", err, attempts, lb.Bad())
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
 }

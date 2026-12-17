@@ -78,6 +78,38 @@ func main() {
 }
 ```
 
+## Load balancing
+
+Use a round-robin client to rotate the first node tried for each request.
+Pass zero for the default 10-second cooldown, or specify a positive duration.
+
+```go
+nodes := []string{"http://node1:4001", "http://node2:4001"}
+client, err := rqlitehttp.NewRoundRobinClient(nodes, 0, nil)
+if err != nil {
+    log.Fatal(err)
+}
+defer client.Close()
+```
+
+For random order, pass the balancer returned by `NewRandomBalancer(nodes, 0)`
+to `NewClientWithLoadBalancer`. Both policies skip nodes after a network
+failure such as a refused connection. The next request after the cooldown
+can use the node again. There are no background health checks. HTTP status
+codes, timeouts, and caller cancellations leave node eligibility unchanged.
+
+On a transport error, GET requests and `/db/query` can try each eligible
+node once while the caller's context is live. If no nodes are available or
+all attempts fail, use `errors.Is(err, rqlitehttp.ErrNoHostsAvailable)`.
+The error also wraps the last transport failure, if any.
+
+The client never fails over a write or a unified `/db/request` batch.
+A lost response can mean the write already committed.
+
+Custom balancers now implement `Hosts() iter.Seq[*url.URL]` and
+`MarkBad(*url.URL)`. Each iterator must finish after yielding each eligible
+URL at most once. The built-in constructors no longer take a health checker.
+
 ## Handling numbers
 When handling a JSON response from rqlite which a number, this library stores it as a [`json.Number`](https://pkg.go.dev/encoding/json#Number). This avoids precision loss. You can then convert it to the type your schema expects. For example, if you expect an `int64`:
 

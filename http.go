@@ -9,7 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"maps"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -479,19 +481,20 @@ const (
 	removePath  = "/remove"
 )
 
-// LoadBalancer is the interface load balancers must support.
+// LoadBalancer selects nodes for a Client. Implementations must be safe for
+// concurrent use. URLs returned by the balancer must be treated as read-only.
 type LoadBalancer interface {
-	// Next returns the next URL to use for the request.
-	Next() (*url.URL, error)
-}
+	// Hosts returns a finite iterator for one request. Each eligible host
+	// is yielded at most once. An empty iterator means no host is available.
+	Hosts() iter.Seq[*url.URL]
 
-type badHostMarker interface {
+	// MarkBad reports a connection failure for a host yielded by Hosts.
+	// It may be called during iteration.
 	MarkBad(*url.URL)
 }
 
-// LoadBalancerCloser is implemented by load balancers that need to release
-// resources (e.g. background health-check goroutines) when they are no longer
-// in use.
+// LoadBalancerCloser is an optional interface for custom balancers that
+// need to release resources when Client.Close is called.
 type LoadBalancerCloser interface {
 	Close() error
 }
@@ -533,10 +536,10 @@ func NewClientWithLoadBalancer(lb LoadBalancer, httpClient *http.Client) (*Clien
 	return cl, nil
 }
 
-// NewRoundRobinClient creates a new Client that automatically selects
-// nodes in round-robin order and suppports health checking for hosts marked bad.
-func NewRoundRobinClient(baseURLs []string, chckFn HostChecker, d time.Duration, httpClient *http.Client) (*Client, error) {
-	lb, err := NewRoundRobinBalancer(baseURLs, chckFn, d)
+// NewRoundRobinClient selects nodes in round-robin order. Failed nodes
+// are skipped for cooldown. A zero cooldown selects DefaultCooldown.
+func NewRoundRobinClient(baseURLs []string, cooldown time.Duration, httpClient *http.Client) (*Client, error) {
+	lb, err := NewRoundRobinBalancer(baseURLs, cooldown)
 	if err != nil {
 		return nil, err
 	}
@@ -588,7 +591,7 @@ func (c *Client) Execute(ctx context.Context, statements SQLStatements, opts *Ex
 		return nil, err
 	}
 
-	resp, err := c.doJSONPostRequest(ctx, executePath, queryParams, bytes.NewReader(body))
+	resp, err := c.doJSONPostRequest(ctx, executePath, queryParams, body, false)
 	if err != nil {
 		return nil, err
 	}
@@ -639,7 +642,7 @@ func (c *Client) Query(ctx context.Context, statements SQLStatements, opts *Quer
 		return nil, err
 	}
 
-	resp, err := c.doJSONPostRequest(ctx, queryPath, queryParams, bytes.NewReader(body))
+	resp, err := c.doJSONPostRequest(ctx, queryPath, queryParams, body, true)
 	if err != nil {
 		return nil, err
 	}
@@ -690,7 +693,8 @@ func (c *Client) Request(ctx context.Context, statements SQLStatements, opts *Re
 		return nil, err
 	}
 
-	resp, err := c.doJSONPostRequest(ctx, requestPath, reqParams, bytes.NewReader(body))
+	// A unified request can include writes that committed before a response was lost.
+	resp, err := c.doJSONPostRequest(ctx, requestPath, reqParams, body, false)
 	if err != nil {
 		return nil, err
 	}
@@ -792,7 +796,9 @@ func (c *Client) RemoveNode(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	resp, err := c.doRequest(ctx, http.MethodDelete, removePath, "application/json", nil, bytes.NewReader(body))
+	resp, err := c.doRequest(ctx, http.MethodDelete, removePath, "application/json", nil, false, func() io.Reader {
+		return bytes.NewReader(body)
+	})
 	if err != nil {
 		return err
 	}
@@ -908,45 +914,35 @@ func (c *Client) Close() error {
 }
 
 func (c *Client) doGetRequest(ctx context.Context, path string, values url.Values) (*http.Response, error) {
-	return c.doRequest(ctx, http.MethodGet, path, "", values, nil)
+	return c.doRequest(ctx, http.MethodGet, path, "", values, true, nil)
 }
 
-func (c *Client) doJSONPostRequest(ctx context.Context, path string, values url.Values, body io.Reader) (*http.Response, error) {
-	return c.doRequest(ctx, http.MethodPost, path, "application/json", values, body)
+func (c *Client) doJSONPostRequest(ctx context.Context, path string, values url.Values, body []byte, retryable bool) (*http.Response, error) {
+	return c.doRequest(ctx, http.MethodPost, path, "application/json", values, retryable, func() io.Reader {
+		return bytes.NewReader(body)
+	})
 }
 
 func (c *Client) doOctetStreamPostRequest(ctx context.Context, path string, values url.Values, body io.Reader) (*http.Response, error) {
-	return c.doRequest(ctx, http.MethodPost, path, "application/octet-stream", values, body)
+	return c.doRequest(ctx, http.MethodPost, path, "application/octet-stream", values, false, func() io.Reader { return body })
 }
 
 func (c *Client) doPlainPostRequest(ctx context.Context, path string, values url.Values, body io.Reader) (*http.Response, error) {
-	return c.doRequest(ctx, http.MethodPost, path, "text/plain", values, body)
+	return c.doRequest(ctx, http.MethodPost, path, "text/plain", values, false, func() io.Reader { return body })
 }
 
-// doRequest builds and executes an HTTP request, returning the response.
-func (c *Client) doRequest(ctx context.Context, method, path string, contentType string, values url.Values, body io.Reader) (*http.Response, error) {
-	marker, retryable := c.lb.(badHostMarker)
-
-	// If the balancer can replace a failing host we may need to retry, which
-	// means the body must be replayable. Otherwise stream it through directly
-	// so callers like Load/Boot don't have to fit the whole upload in memory.
-	var bodyBytes []byte
-	if retryable && body != nil {
-		var err error
-		bodyBytes, err = io.ReadAll(body)
-		if err != nil {
-			return nil, err
-		}
-		body = nil
+// doRequest tries another host on transport failure only when the caller
+// permits retries. For retryable requests, newBody must return a fresh reader.
+func (c *Client) doRequest(ctx context.Context, method, path, contentType string, values url.Values, retryable bool, newBody func() io.Reader) (*http.Response, error) {
+	if ctx == nil {
+		return nil, errors.New("nil context")
 	}
-
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	var lastErr error
-	for {
-		baseURL, err := c.lb.Next()
-		if err != nil {
-			if lastErr != nil {
-				return nil, fmt.Errorf("%w: %v", ErrNoHostsAvailable, lastErr)
-			}
+	for baseURL := range c.lb.Hosts() {
+		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		fullURL := baseURL.JoinPath(path)
@@ -955,10 +951,8 @@ func (c *Client) doRequest(ctx context.Context, method, path string, contentType
 		fullURL.RawQuery = currValues.Encode()
 
 		var reqBody io.Reader
-		if bodyBytes != nil {
-			reqBody = bytes.NewReader(bodyBytes)
-		} else if body != nil {
-			reqBody = body
+		if newBody != nil {
+			reqBody = newBody()
 		}
 		req, err := http.NewRequestWithContext(ctx, method, fullURL.String(), reqBody)
 		if err != nil {
@@ -974,12 +968,24 @@ func (c *Client) doRequest(ctx context.Context, method, path string, contentType
 			return resp, nil
 		}
 
-		lastErr = err
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		// A slow query can time out on a healthy host. Only penalize
+		// concrete network failures, independently of whether we retry.
+		var opErr *net.OpError
+		if errors.As(err, &opErr) && !opErr.Timeout() {
+			c.lb.MarkBad(baseURL)
+		}
 		if !retryable {
 			return nil, err
 		}
-		marker.MarkBad(baseURL)
+		lastErr = err
 	}
+	if lastErr != nil {
+		return nil, fmt.Errorf("%w: %w", ErrNoHostsAvailable, lastErr)
+	}
+	return nil, ErrNoHostsAvailable
 }
 
 func (c *Client) applyBasicAuth(req *http.Request) {

@@ -1,0 +1,86 @@
+rqlite-go-http bug review
+=========================
+
+These findings describe commit d4536cd, before the fixes on
+fix-http-client-correctness. The numbers match the original review.
+P0 is critical, P1 is high priority, and P2 is medium priority.
+
+1. [P0] Retrying a write can apply it twice
+   http.go - Client.doRequest
+
+   If a node commits an INSERT but the response is lost, the client can
+   send the same write to another node. In a test, one ExecuteSingle call
+   inserted two rows and returned success. Mixed batches sent through
+   /db/request can also contain writes.
+
+2. [P0] One canceled request can disable a shared client
+   http.go - Client.doRequest
+   https://github.com/rqlite/rqlite-go-http/issues/36
+
+   A canceled or expired context causes every attempt to fail. The client
+   marks each host unhealthy, so later calls with valid contexts fail too.
+   Without health checks, the round-robin and random balancers never
+   recover. The returned error also hides the cancellation from errors.Is.
+
+3. [P1] Load can report success when a SQL restore fails
+   http.go - Client.Load
+
+   Loading an INSERT into a missing table returns HTTP 200 with a database
+   error in the response body. Load checks only the HTTP status and returns
+   nil. The caller has no way to detect the failed restore, even with
+   PromoteErrors enabled.
+
+4. [P1] Byte slices bind as base64 text instead of SQLite BLOBs
+   statements.go - SQLStatement.MarshalJSON
+
+   The Go JSON encoder turns []byte into a base64 string for both named
+   and positional parameters. Passing []byte{0, 127, 255} binds the text
+   "AH//" instead of the three bytes 00 7F FF. This changes both the
+   SQLite storage class and the stored data.
+
+5. [P1] Execute discards rows from RETURNING clauses
+   http.go - ExecuteResult
+
+   For INSERT INTO t DEFAULT VALUES RETURNING id, rqlite returns columns,
+   types and values. ExecuteResult has no fields for them, so decoding
+   silently drops the generated ID even though the write succeeds.
+
+6. [P1] Retries can continue indefinitely as hosts recover
+   http.go - Client.doRequest
+
+   A background health check can restore a failed host while the client
+   tries another node. The retry loop does not track attempted hosts.
+   With two hosts repeatedly restored, a single call made eight attempts
+   before the test stopped it. A per-attempt timeout cannot bound the
+   total duration of the call.
+
+7. [P1] Associative result getters can panic on valid responses
+   http.go - decodeResults, Query and Request
+
+   Write-only batches and error-only responses fit both result shapes.
+   The decoder tries the default shape first, even with Associative set.
+   GetRequestResultsAssoc can therefore panic after a successful write,
+   and GetQueryResultsAssoc can panic on a query error.
+
+8. [P2] Timeout does not limit SQL execution as documented
+   options.go - QueryOptions and RequestOptions
+
+   Timeout sends the forwarding parameter timeout. A long-running read
+   completed with timeout=1ms but timed out with db_timeout=1ms. The
+   client has no separate option for db_timeout. The server ignores
+   database timeouts for batches containing writes.
+
+9. [P2] Decoding SQL parameters can round large integers
+   statements.go - SQLStatement.UnmarshalJSON
+
+   JSON numbers in named and positional parameters pass through float64.
+   Decoding and re-encoding 9007199254740993 changed it to 9007199254740992.
+   Resending a statement can therefore target the wrong row.
+
+10. [P2] Reusing a SQLStatement can retain old parameter bindings
+    statements.go - SQLStatement.UnmarshalJSON
+
+    Decoding a positional statement into a previously named statement
+    leaves the old named parameters in place. MarshalJSON gives them
+    precedence over the new positional arguments. Decoding plain SQL
+    also retains old bindings, and an empty array retains the old SQL.

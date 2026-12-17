@@ -130,7 +130,7 @@ func Test_EndToEnd_LoadBalancer(t *testing.T) {
 	}
 	ctx := context.Background()
 
-	client, err := NewRoundRobinClient([]string{fmt.Sprintf("http://%s:4001", host)}, nil, 0, nil)
+	client, err := NewRoundRobinClient([]string{fmt.Sprintf("http://%s:4001", host)}, 0, nil)
 	if err != nil {
 		t.Fatalf("Error creating round-robin client: %s", err)
 	}
