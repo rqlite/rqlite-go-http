@@ -867,7 +867,7 @@ func Test_ResponseErr(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			for _, resp := range []errResponse{&ExecuteResponse{}, &QueryResponse{}, &RequestResponse{}} {
+			for _, resp := range []errResponse{&ExecuteResponse{}, &LoadResponse{}, &QueryResponse{}, &RequestResponse{}} {
 				if err := json.Unmarshal([]byte(tt.body), resp); err != nil {
 					t.Fatalf("%T: unexpected error unmarshalling body: %v", resp, err)
 				}
@@ -979,7 +979,7 @@ func Test_Load_SQL(t *testing.T) {
 			t.Fatalf("posted data does not match.\nwant: %q\ngot:  %q", expectedData, postedData)
 		}
 
-		w.WriteHeader(http.StatusOK)
+		io.WriteString(w, `{"results":[{}],"time":0.25}`)
 	}))
 	defer server.Close()
 
@@ -988,9 +988,48 @@ func Test_Load_SQL(t *testing.T) {
 		t.Fatalf("unexpected error from NewClient: %v", err)
 	}
 	dataReader := bytes.NewReader(expectedData)
-	err = cl.Load(context.Background(), dataReader, nil)
+	resp, err := cl.Load(context.Background(), dataReader, nil)
 	if err != nil {
 		t.Fatalf("unexpected error calling Load: %v", err)
+	}
+	if resp == nil || resp.Err() != nil || len(resp.Results) != 1 || resp.Time != 0.25 {
+		t.Fatalf("unexpected SQL load response: %+v", resp)
+	}
+}
+
+// Test_Load_StatementError verifies that a SQL error in an HTTP 200 response
+// is available to the caller and can be promoted to a Go error.
+func Test_Load_StatementError(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"results":[{"error_v2":{"message":"no such table: missing","sqlite":{"code":1}}}]}`)
+	}))
+	defer server.Close()
+
+	c, err := NewClient(server.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	for _, promote := range []bool{false, true} {
+		c.PromoteErrors(promote)
+		resp, err := c.Load(t.Context(), bytes.NewBufferString("INSERT INTO missing VALUES(1)"), nil)
+		if resp == nil || len(resp.Results) != 1 {
+			t.Fatalf("promote=%v: response = %+v, err = %v", promote, resp, err)
+		}
+		var stmtErr *StatementError
+		if !errors.As(resp.Err(), &stmtErr) || stmtErr.Message != "no such table: missing" {
+			t.Fatalf("expected missing table error, got %v", resp.Err())
+		}
+		if stmtErr != resp.Results[0].Error || stmtErr.SQLite == nil || stmtErr.SQLite.Code != 1 {
+			t.Fatalf("unexpected statement error: %+v", stmtErr)
+		}
+		if promote {
+			if !errors.Is(err, stmtErr) {
+				t.Fatalf("expected promoted statement error, got %v", err)
+			}
+		} else if err != nil {
+			t.Fatalf("unexpected error without promotion: %v", err)
+		}
 	}
 }
 
@@ -1033,9 +1072,12 @@ func Test_Load_Binary(t *testing.T) {
 		t.Fatalf("unexpected error from NewClient: %v", err)
 	}
 	dataReader := bytes.NewReader(expectedData)
-	err = cl.Load(context.Background(), dataReader, nil)
+	resp, err := cl.Load(context.Background(), dataReader, nil)
 	if err != nil {
 		t.Fatalf("unexpected error calling Load: %v", err)
+	}
+	if resp == nil || resp.Err() != nil || len(resp.Results) != 0 {
+		t.Fatalf("unexpected binary load response: %+v", resp)
 	}
 }
 
@@ -1425,7 +1467,7 @@ func Test_Load_StreamsBody(t *testing.T) {
 	}
 
 	cr := &countingReader{r: bytes.NewReader(payload)}
-	if err := cl.Load(context.Background(), cr, nil); err != nil {
+	if _, err := cl.Load(context.Background(), cr, nil); err != nil {
 		t.Fatal(err)
 	}
 	// 13 bytes are sniffed up front; everything after that should be streamed
@@ -1435,19 +1477,33 @@ func Test_Load_StreamsBody(t *testing.T) {
 	}
 }
 
-func Test_Load_NonOKStatus(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Error(w, "boom", http.StatusInternalServerError)
-	}))
-	defer server.Close()
-
-	cl, err := NewClient(server.URL, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = cl.Load(context.Background(), bytes.NewReader([]byte("CREATE TABLE t (x int)")), nil)
-	if err == nil {
-		t.Fatal("expected error for non-200 status")
+// Test_Load_ResponseFailure checks that HTTP and decoding failures return
+// a Go error and no load response.
+func Test_Load_ResponseFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"non-200 status", http.StatusInternalServerError, "boom"},
+		{"malformed response", http.StatusOK, `{"results":[`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				io.WriteString(w, tc.body)
+			}))
+			defer server.Close()
+			c, err := NewClient(server.URL, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			resp, err := c.Load(t.Context(), bytes.NewBufferString("CREATE TABLE t (x int)"), nil)
+			if err == nil || resp != nil {
+				t.Fatalf("expected nil response and an error, got %+v, %v", resp, err)
+			}
+		})
 	}
 }
 
