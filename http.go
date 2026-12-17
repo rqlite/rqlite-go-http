@@ -89,6 +89,32 @@ func tlsClient(cfg *tls.Config) *http.Client {
 	}
 }
 
+// StatementResult describes the outcome of a SQL statement in an
+// ExecuteResponse or LoadResponse.
+type StatementResult struct {
+	LastInsertID int64   `json:"last_insert_id"`
+	RowsAffected int64   `json:"rows_affected"`
+	Time         float64 `json:"time,omitempty"`
+
+	// Error is set if the statement failed.
+	Error *StatementError `json:"error_v2,omitempty"`
+}
+
+// UnmarshalJSON implements json.Unmarshaler, accepting both the legacy and
+// structured error fields.
+func (r *StatementResult) UnmarshalJSON(data []byte) error {
+	type Alias StatementResult
+	aux := struct {
+		*Alias
+		legacyError
+	}{Alias: (*Alias)(r)}
+	if err := decodeUseNumber(data, &aux); err != nil {
+		return err
+	}
+	r.Error = aux.merge(r.Error)
+	return nil
+}
+
 // StatementError describes why a statement failed.
 //
 // It is the decoded form of the "error_v2" object returned by rqlite v10.6.0
@@ -145,11 +171,11 @@ func statementError(i int, e *StatementError) error {
 
 // ExecuteResponse represents the JSON returned by /db/execute.
 type ExecuteResponse struct {
-	Results        []ExecuteResult `json:"results"`
-	Time           float64         `json:"time,omitempty"`
-	Error          string          `json:"error,omitempty"`
-	SequenceNumber int64           `json:"sequence_number,omitempty"`
-	RaftIndex      int64           `json:"raft_index,omitempty"`
+	Results        []StatementResult `json:"results"`
+	Time           float64           `json:"time,omitempty"`
+	Error          string            `json:"error,omitempty"`
+	SequenceNumber int64             `json:"sequence_number,omitempty"`
+	RaftIndex      int64             `json:"raft_index,omitempty"`
 }
 
 // Err returns the first error in the response, or nil if the request and every
@@ -157,24 +183,24 @@ type ExecuteResponse struct {
 // error is a *StatementError wrapped with the index of the failed statement, so
 // use errors.As to retrieve it.
 func (er *ExecuteResponse) Err() error {
-	return executeResponseError(er.Error, er.Results)
+	return statementResponseError(er.Error, er.Results)
 }
 
 // LoadResponse represents the JSON returned by /db/load. A successful
 // binary restore can have no statement results.
 type LoadResponse struct {
-	Results []ExecuteResult `json:"results"`
-	Time    float64         `json:"time,omitempty"`
-	Error   string          `json:"error,omitempty"`
+	Results []StatementResult `json:"results"`
+	Time    float64           `json:"time,omitempty"`
+	Error   string            `json:"error,omitempty"`
 }
 
 // Err returns the request error or the first statement error, as in
 // ExecuteResponse.Err. It returns nil if the load succeeded.
 func (lr *LoadResponse) Err() error {
-	return executeResponseError(lr.Error, lr.Results)
+	return statementResponseError(lr.Error, lr.Results)
 }
 
-func executeResponseError(message string, results []ExecuteResult) error {
+func statementResponseError(message string, results []StatementResult) error {
 	if message != "" {
 		return errors.New(message)
 	}
@@ -186,30 +212,8 @@ func executeResponseError(message string, results []ExecuteResult) error {
 	return nil
 }
 
-// ExecuteResult is a statement result in an ExecuteResponse or LoadResponse.
-type ExecuteResult struct {
-	LastInsertID int64   `json:"last_insert_id"`
-	RowsAffected int64   `json:"rows_affected"`
-	Time         float64 `json:"time,omitempty"`
-
-	// Error is set if the statement failed.
-	Error *StatementError `json:"error_v2,omitempty"`
-}
-
-// UnmarshalJSON implements json.Unmarshaler, accepting both the legacy and
-// structured error fields.
-func (r *ExecuteResult) UnmarshalJSON(data []byte) error {
-	type Alias ExecuteResult
-	aux := struct {
-		*Alias
-		legacyError
-	}{Alias: (*Alias)(r)}
-	if err := decodeUseNumber(data, &aux); err != nil {
-		return err
-	}
-	r.Error = aux.merge(r.Error)
-	return nil
-}
+// ExecuteResult is the original name for StatementResult.
+type ExecuteResult = StatementResult
 
 // QueryResults is a placeholder for either []QueryResult or []QueryResultAssoc.
 type QueryResults any
@@ -347,7 +351,7 @@ type RequestResponse struct {
 // RequestResult is an element of RequestResponse.Results.
 // It may include either Query-like results, Execute-like results, or both.
 type RequestResult struct {
-	// Same fields as QueryResult plus ExecuteResult fields.
+	// Same fields as QueryResult plus StatementResult fields.
 	// If read-only, LastInsertID and RowsAffected would be empty;
 	// if write-only, Columns and Values would be empty.
 	Columns      []string `json:"columns"`

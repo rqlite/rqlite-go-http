@@ -127,8 +127,9 @@ if err := resp.Err(); err != nil {
 ```
 
 With `client.PromoteErrors(true)`, `Load` returns the database error alongside
-the response, so checking `err` is sufficient. SQL loads can include statement
-results in `resp.Results`. A successful binary restore can have no results.
+the response, so checking `err` is sufficient. Both `Load` and `Execute` expose
+statement results as `[]StatementResult` in `resp.Results`. A successful binary
+restore can have no results.
 
 ## Handling numbers
 When handling a JSON response from rqlite which a number, this library stores it as a [`json.Number`](https://pkg.go.dev/encoding/json#Number). This avoids precision loss. You can then convert it to the type your schema expects. For example, if you expect an `int64`:
