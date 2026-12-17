@@ -3,6 +3,7 @@ package http
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 )
 
 // SQLStatement represents a single SQL statement, possibly with parameters.
@@ -35,26 +36,55 @@ func NewSQLStatement(stmt string, args ...any) (*SQLStatement, error) {
 	return &s, nil
 }
 
-// MarshalJSON implements a custom JSON representation so that SQL statements
-// always appear as an array in the format rqlite expects.
+// MarshalJSON encodes plain SQL as a string and parameterized SQL as an array.
+// Byte slices bind as BLOBs, with a nil slice representing SQL NULL.
 func (s *SQLStatement) MarshalJSON() ([]byte, error) {
 	if len(s.NamedParams) > 0 {
-		// e.g. ["INSERT INTO foo(name, age) VALUES(:name, :age)", { "name": "...", "age": ... }]
-		arr := []any{s.SQL, s.NamedParams}
-		return json.Marshal(arr)
+		// Copy the caller's map only if a BLOB needs conversion.
+		var params map[string]any
+		for name, value := range s.NamedParams {
+			if b, ok := value.([]byte); ok {
+				if params == nil {
+					params = maps.Clone(s.NamedParams)
+				}
+				params[name] = blobParameter(b)
+			}
+		}
+		if params == nil {
+			params = s.NamedParams
+		}
+		return json.Marshal([]any{s.SQL, params})
 	}
 
 	if len(s.PositionalParams) > 0 {
 		// e.g. ["INSERT INTO foo(name, age) VALUES(?, ?)", "param1", 123, ...]
 		arr := make([]any, 1, 1+len(s.PositionalParams))
 		arr[0] = s.SQL
-		arr = append(arr, s.PositionalParams...)
+		for _, value := range s.PositionalParams {
+			if b, ok := value.([]byte); ok {
+				value = blobParameter(b)
+			}
+			arr = append(arr, value)
+		}
 		return json.Marshal(arr)
 	}
 
 	// No parameters => just return "SQL" as a JSON string.
 	// e.g. "CREATE TABLE foo (id INTEGER NOT NULL ...)"
 	return json.Marshal(s.SQL)
+}
+
+// blobParameter uses uint16 because encoding/json encodes []byte as base64
+// text. rqlite binds a JSON array of byte values as a SQLite BLOB.
+func blobParameter(b []byte) []uint16 {
+	if b == nil {
+		return nil
+	}
+	values := make([]uint16, len(b))
+	for i, v := range b {
+		values[i] = uint16(v)
+	}
+	return values
 }
 
 // UnmarshalJSON implements a custom JSON representation so that SQL statements
