@@ -1,6 +1,7 @@
 package http
 
 import (
+	"encoding/json"
 	"reflect"
 	"testing"
 )
@@ -50,5 +51,50 @@ func Test_NewSQLStatementFrom_Named(t *testing.T) {
 	}}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got: %v, want: %v", got, want)
+	}
+}
+
+// Test_SQLStatement_BLOBParameters checks that byte slices encode as arrays
+// and that empty BLOBs remain distinct from SQL NULL.
+func Test_SQLStatement_BLOBParameters(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		sql  string
+		args []any
+		want string
+	}{
+		{
+			name: "positional",
+			sql:  "SELECT ?, ?, ?, ?",
+			args: []any{[]byte{0, 127, 255}, []byte{}, []byte(nil), "AH//"},
+			want: `["SELECT ?, ?, ?, ?",[0,127,255],[],null,"AH//"]`,
+		},
+		{
+			name: "named",
+			sql:  "SELECT :a, :b, :c, :d",
+			args: []any{map[string]any{"a": []byte{0, 127, 255}, "b": []byte{}, "c": []byte(nil), "d": "AH//"}},
+			want: `["SELECT :a, :b, :c, :d",{"a":[0,127,255],"b":[],"c":null,"d":"AH//"}]`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stmt, err := NewSQLStatement(tc.sql, tc.args...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := json.Marshal(stmt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != tc.want {
+				t.Errorf("got %s, want %s", got, tc.want)
+			}
+			param := tc.args[0]
+			if named, ok := param.(map[string]any); ok {
+				param = named["a"]
+			}
+			if !reflect.DeepEqual(param, []byte{0, 127, 255}) {
+				t.Errorf("marshaling changed the caller's parameter to %#v", param)
+			}
+		})
 	}
 }

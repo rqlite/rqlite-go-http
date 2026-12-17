@@ -131,6 +131,12 @@ the response, so checking `err` is sufficient. Both `Load` and `Execute` expose
 statement results as `[]StatementResult` in `resp.Results`. A successful binary
 restore can have no results.
 
+## BLOB parameters
+
+Pass a `[]byte` as a positional or named SQL parameter to bind a SQLite BLOB.
+An empty `[]byte{}` binds an empty BLOB and `[]byte(nil)` binds SQL NULL.
+If you want to store base64 text, encode it as a string before passing it to the client.
+
 ## Handling numbers
 When handling a JSON response from rqlite which a number, this library stores it as a [`json.Number`](https://pkg.go.dev/encoding/json#Number). This avoids precision loss. You can then convert it to the type your schema expects. For example, if you expect an `int64`:
 
